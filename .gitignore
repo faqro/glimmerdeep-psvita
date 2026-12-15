@@ -1,0 +1,11 @@
+build/
+_tmp/
+*.vpk
+*.self
+*.velf
+*.elf
+*.map
+*.o
+*.d
+*.sfo
+

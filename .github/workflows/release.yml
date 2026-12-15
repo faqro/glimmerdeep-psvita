@@ -1,0 +1,60 @@
+name: Build & Release PS Vita App
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-vita:
+    runs-on: ubuntu-latest
+    container: vitasdk/vitasdk:latest
+
+    steps:
+      - name: Install CMake and tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake ninja-build curl ca-certificates zip git
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Stamp version from release tag
+        if: github.event_name == 'release'
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          echo "VITA_APP_VERSION=$(echo "$VERSION" | awk -F. '{printf "%02d.%02d", $1, $2}')" >> "$GITHUB_ENV"
+
+      # CMakeLists.txt downloads the pre-built Wiistero vita-armv7 pack of the faqro/wiistero-homebrew release named by
+      # WIISTERO_TAG (v0.27.0a8, checked against the SHA-256 pinned there); nothing of Wiistero is compiled here.
+      - name: Configure
+        run: |
+          cmake -S . -B build -G Ninja \
+                -DCMAKE_TOOLCHAIN_FILE=cmake/VitaToolchain.cmake \
+                -DCMAKE_BUILD_TYPE=Release \
+                ${VITA_APP_VERSION:+-DVITA_APP_VERSION=$VITA_APP_VERSION}
+
+      - name: Build glimmerdeep.vpk
+        run: |
+          cmake --build build -j"$(nproc)"
+          ls -lh build/glimmerdeep.vpk
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/glimmerdeep.vpk dist/glimmerdeep-psvita.vpk
+
+      - name: Upload app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: glimmerdeep-psvita
+          path: dist
+
+      - name: Attach app to GitHub Release
+        if: github.event_name == 'release'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/glimmerdeep-psvita.vpk
