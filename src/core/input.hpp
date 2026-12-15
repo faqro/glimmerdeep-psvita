@@ -43,6 +43,10 @@ struct MenuInputState {
     bool prevTab = false;
     bool nextTab = false;
     bool openChat = false;
+    bool pointerValid = false;
+    float pointerX = 180.0f;
+    float pointerY = 135.0f;
+    bool pointerClick = false; // front touch: the frame the finger goes down
 };
 
 class InputManager {
@@ -80,6 +84,10 @@ public:
     static const char* actionText(ControlScheme scheme, GameAction act);
     static const char* schemeLabel(ControlScheme scheme);
     static const char* schemeDescription(ControlScheme scheme);
+    static bool movesWithRightStick(ControlScheme scheme);
+    // Glyph of the layout's main attack button (iconForAction(Attack) returns the extra Square alternative where there is one)
+    static const char* attackPrimaryIcon(ControlScheme scheme);
+    static bool hasAltAttack(ControlScheme scheme);
 
     uint32_t rawJitter() const;
 
@@ -101,6 +109,7 @@ private:
     MenuInputState menu_;
     Pad pads_[MAX_PADS];
     bool padsUsePortZero_ = true;
+    bool touchWasDown_ = false;
 
     NavDir lastNav_ = NavDir::None;
     float navRepeatMs_ = 0.0f;

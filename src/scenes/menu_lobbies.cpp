@@ -7,6 +7,7 @@
 #include "data/pets.hpp"
 #include "gfx/renderer.hpp"
 #include "net/net.hpp"
+#include "net/snapshot_json.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -119,6 +120,43 @@ void updateLocalLobby(float dt) {
 
     const auto& m = g_input.menu();
 
+    const float cardXs[4] = { 96.0f, 264.0f, 96.0f, 264.0f };
+    const float cardYs[4] = { 88.0f, 88.0f, 160.0f, 160.0f };
+
+    if (m.pointerValid) {
+        float ox = g_gfx.menuOffsetX();
+        for (int i = 0; i < 4; ++i) {
+            if (!s_localSlots[i].joined) continue;
+            float cx = ox + cardXs[i];
+            float cy = cardYs[i];
+            if (hitRect(m.pointerX, m.pointerY, cx - 67.0f, cy, 14.0f, 18.0f) && m.pointerClick) {
+                cycleSlotSkin(i, -1);
+                return;
+            }
+            if (hitRect(m.pointerX, m.pointerY, cx - 33.0f, cy, 14.0f, 18.0f) && m.pointerClick) {
+                cycleSlotSkin(i, 1);
+                return;
+            }
+            if (hitRect(m.pointerX, m.pointerY, cx - 20.0f, cy + 18.0f, 12.0f, 14.0f) && m.pointerClick) {
+                cycleSlotScheme(i, -1);
+                return;
+            }
+            if (hitRect(m.pointerX, m.pointerY, cx + 32.0f, cy + 18.0f, 88.0f, 14.0f) && m.pointerClick) {
+                cycleSlotScheme(i, 1);
+                return;
+            }
+        }
+
+        if (hitRect(m.pointerX, m.pointerY, ox + 112.0f, 238.0f, 108.0f, 22.0f)) {
+            s_localFocusArea = 1; s_localBottomIdx = 0;
+            if (m.pointerClick) { g_audio.playSfx(SfxId::Hit); g_scenes.goMenu(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 248.0f, 238.0f, 120.0f, 22.0f)) {
+            s_localFocusArea = 1; s_localBottomIdx = 1;
+            if (m.pointerClick) { startLocalCoopRun(); return; }
+        }
+    }
+
     // Check unassigned controller join
     std::vector<std::pair<ControlScheme, int>> used;
     for (int i = 0; i < 4; ++i) {
@@ -176,7 +214,7 @@ void updateLocalLobby(float dt) {
         s_localBottomIdx = 1 - s_localBottomIdx;
     }
 
-    if (m.select && s_localFocusArea == 1) {
+    if (m.select && !m.pointerClick && s_localFocusArea == 1) {
         if (s_localBottomIdx == 0) { g_audio.playSfx(SfxId::Hit); g_scenes.goMenu(); }
         else startLocalCoopRun();
     }
@@ -213,12 +251,14 @@ void renderLocalLobby() {
             g_gfx.drawText(cx - 67.0f, cy, "<", 8.0f, 0xffe066, 0.5f, 0.5f, 0.0f, arrAlpha);
             g_gfx.drawText(cx - 33.0f, cy, ">", 8.0f, 0xffe066, 0.5f, 0.5f, 0.0f, arrAlpha);
 
-            g_gfx.drawText(cx - 24.0f, cy - 17.0f, title, 8.0f, 0xffe066, 0.0f, 0.5f);
-            g_gfx.drawText(cx - 24.0f, cy - 2.0f, Data::avatarLabel(sl.cfg.paletteId), 8.0f, 0xffffff, 0.0f, 0.5f, 92.0f);
+            std::string ttl = (g_save.settings().hideUsernames || sl.cfg.name.empty()) ? std::string(title) : sl.cfg.name;
+            g_gfx.drawText(cx - 24.0f, cy - 21.0f, ttl, 8.0f, 0xffe066, 0.0f, 0.5f, 92.0f);
+            g_gfx.drawText(cx - 24.0f, cy - 9.0f, "JOINED!", 8.0f, 0x66ffd9, 0.0f, 0.5f);
+            g_gfx.drawText(cx - 24.0f, cy + 3.0f, Data::avatarLabel(sl.cfg.paletteId), 8.0f, 0xffe066, 0.0f, 0.5f, 92.0f);
 
             char sch[32];
             std::snprintf(sch, sizeof(sch), "< %s >", InputManager::schemeLabel(sl.cfg.scheme));
-            g_gfx.drawText(cx - 24.0f, cy + 14.0f, sch, 8.0f, 0x66ffd9, 0.0f, 0.5f);
+            g_gfx.drawText(cx - 24.0f, cy + 18.0f, sch, 8.0f, 0x66ffd9, 0.0f, 0.5f);
         } else {
             std::string defTex = std::string("player_") + Data::PLAYER_PALETTES[i % Data::BASE_PALETTE_COUNT].id;
             g_gfx.drawSpriteKey(defTex.c_str(), cx - 50.0f, cy, 0, 2.0f, 2.0f, 0.0f, 0xffffff, 0.28f);
@@ -256,6 +296,7 @@ int s_lobbyFocus = 1; // 0=BACK, 1=START/READY, 2=TRY ALT BACKEND
 float s_lobbyWaitMs = 0.0f;
 bool s_lobbyTriedAlt = false;
 bool s_lobbyTimedOut = false;
+Net::Backend s_lobbyInitialBackend = Net::Backend::Nostr;
 std::string s_lobbyNotice;
 float s_lobbyNoticeMs = 0.0f;
 
@@ -265,8 +306,12 @@ void enterOnlineLobby() {
     s_lobbyWaitMs = 0.0f;
     s_lobbyTriedAlt = false;
     s_lobbyTimedOut = false;
+    s_lobbyInitialBackend = g_net.backend;
     s_lobbyNotice.clear();
     s_lobbyNoticeMs = 0.0f;
+
+    g_net.onPeerJoined = nullptr;
+    g_net.onPeerLeft = nullptr;
 
     g_net.onGameStart = [](uint32_t seed, int levelIndex, const Net::Json* restore) {
         GameStartParams p;
@@ -276,20 +321,7 @@ void enterOnlineLobby() {
         p.restoreReconnect = (restore != nullptr);
         if (restore) {
             p.hasCarryPlayer = true;
-            p.carryPlayer.id = g_net.localPeerId;
-            p.carryPlayer.name = g_net.localName;
-            p.carryPlayer.paletteId = restore->get("paletteId").asString(g_net.localPaletteId);
-            p.carryPlayer.gx = static_cast<int>(restore->get("gx").asInt(0));
-            p.carryPlayer.gy = static_cast<int>(restore->get("gy").asInt(2));
-            p.carryPlayer.x = static_cast<float>(restore->get("x").asNumber(88.0));
-            p.carryPlayer.y = static_cast<float>(restore->get("y").asNumber(88.0));
-            p.carryPlayer.hp = static_cast<int>(restore->get("hp").asInt(16));
-            p.carryPlayer.maxHp = static_cast<int>(restore->get("maxHp").asInt(16));
-            p.carryPlayer.shield = static_cast<int>(restore->get("shield").asInt(0));
-            p.carryPlayer.stamina = static_cast<float>(restore->get("stamina").asNumber(4.0));
-            p.carryPlayer.maxStamina = static_cast<float>(restore->get("maxStamina").asNumber(4.0));
-            p.carryPlayer.shards = static_cast<int>(restore->get("shards").asInt(0));
-            p.carryPlayer.downed = restore->get("downed").asBool(false);
+            Net::restoreSnapshotFromJson(*restore, p.carryPlayer);
         }
         g_scenes.goGame(p);
     };
@@ -317,6 +349,11 @@ void updateOnlineLobby(float dt) {
             g_net.broadcastLobbySelf(s_lobbyReady);
         } else if (s_lobbyWaitMs >= 16000.0f && !s_lobbyTimedOut) {
             s_lobbyTimedOut = true;
+            // Nobody answered on either network: go back to the one the player chose
+            if (g_net.backend != s_lobbyInitialBackend) {
+                g_net.switchBackend(s_lobbyInitialBackend);
+                g_net.broadcastLobbySelf(s_lobbyReady);
+            }
         }
     }
 
@@ -357,6 +394,22 @@ void updateOnlineLobby(float dt) {
         g_audio.playSfx(SfxId::Pickup);
     };
 
+    if (m.pointerValid) {
+        float ox = g_gfx.menuOffsetX();
+        if (showAltBtn && hitRect(m.pointerX, m.pointerY, ox + 180.0f, 226.0f, 120.0f, 14.0f)) {
+            s_lobbyFocus = 2;
+            if (m.pointerClick) { doAlt(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 115.0f, 244.0f, 100.0f, 22.0f)) {
+            s_lobbyFocus = 0;
+            if (m.pointerClick) { doBack(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 245.0f, 244.0f, 116.0f, 22.0f)) {
+            s_lobbyFocus = 1;
+            if (m.pointerClick) { doMain(); return; }
+        }
+    }
+
     if (m.back) { doBack(); return; }
     if (m.nav == NavDir::Left || m.nav == NavDir::Right) {
         g_audio.playSfx(SfxId::Swing);
@@ -365,7 +418,7 @@ void updateOnlineLobby(float dt) {
         g_audio.playSfx(SfxId::Swing);
         s_lobbyFocus = (s_lobbyFocus == 2) ? 1 : 2;
     }
-    if (m.select) {
+    if (m.select && !m.pointerClick) {
         if (s_lobbyFocus == 0) doBack();
         else if (s_lobbyFocus == 2) doAlt();
         else doMain();
@@ -452,7 +505,15 @@ void enterGameOver(const GameOverParams& params) {
     g_audio.stopBossLaughLoop();
     g_audio.setMusicTrack(MusicTrack::Menu);
 
-    s_overPlayAgainReady = (g_net.mode == Net::Mode::Host);
+    g_net.onRemotePlayerState = nullptr;
+    g_net.onWorldSync = nullptr;
+    g_net.onRoomSync = nullptr;
+    g_net.onRemoteAttack = nullptr;
+    g_net.onRemoteInteract = nullptr;
+    g_net.onPeerJoined = nullptr;
+    g_net.onPeerLeft = nullptr;
+
+ s_overPlayAgainReady = (g_net.mode == Net::Mode::Host);
     s_overFocus = (g_net.mode != Net::Mode::Solo && s_overPlayAgainReady) ? 1 : 0;
     s_overStatus = (g_net.mode == Net::Mode::Client) ? "Waiting for host to Play Again..." : "";
 
@@ -494,9 +555,25 @@ void updateGameOver(float dt) {
         g_scenes.goOnlineLobby();
     };
 
+    float ox = g_gfx.menuOffsetX();
     if (g_net.mode == Net::Mode::Solo) {
+        if (m.pointerValid && m.pointerClick && hitRect(m.pointerX, m.pointerY, ox + 180.0f, 186.0f, 130.0f, 22.0f)) {
+            goMainMenu();
+            return;
+        }
         if (m.select || m.back) goMainMenu();
         return;
+    }
+
+    if (m.pointerValid) {
+        if (hitRect(m.pointerX, m.pointerY, ox + 115.0f, 188.0f, 106.0f, 22.0f)) {
+            s_overFocus = 0;
+            if (m.pointerClick) { goMainMenu(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 245.0f, 188.0f, 116.0f, 22.0f)) {
+            s_overFocus = 1;
+            if (m.pointerClick) { goPlayAgain(); return; }
+        }
     }
 
     if (m.back) { goMainMenu(); return; }
@@ -504,7 +581,7 @@ void updateGameOver(float dt) {
         g_audio.playSfx(SfxId::Swing);
         s_overFocus = 1 - s_overFocus;
     }
-    if (m.select) {
+    if (m.select && !m.pointerClick) {
         if (s_overFocus == 0) goMainMenu();
         else goPlayAgain();
     }
@@ -516,7 +593,7 @@ void renderGameOver() {
     g_gfx.setScreenSpace();
     g_gfx.fillRect(0.0f, 0.0f, vw, 270.0f, 0x0b0917);
 
-    float ga = 0.35f + 0.2f * (0.5f + 0.5f * std::sin(s_overAnimMs * 0.0035f));
+    float ga = 0.35f + 0.2f * (1.0f - std::fabs(std::fmod(s_overAnimMs, 3600.0f) / 1800.0f - 1.0f));
     g_gfx.drawSprite(Assets::TexId::glow_soft, ox + 180.0f, 90.0f, 0, 3.5f, 3.5f, 0.0f,
                      s_overParams.victory ? 0x66ffd9u : 0xff47b6u, ga, false, 0.5f, 0.5f, BlendMode::Additive);
 
@@ -579,7 +656,7 @@ void enterCredits() {
 void updateCredits(float dt) {
     s_credMs += dt;
     const auto& m = g_input.menu();
-    if (m.back || m.select) {
+    if (m.back || m.select || m.pointerClick) {
         g_audio.setMusicTrack(MusicTrack::Menu);
         g_scenes.goMenu();
         return;
@@ -611,6 +688,7 @@ void renderCredits() {
         else if (s_credMs > 800.0f + ln.holdMs) {
             alpha = 1.0f - std::min(1.0f, (s_credMs - 800.0f - ln.holdMs) / 800.0f);
         }
+        alpha = 0.5f - 0.5f * std::cos(3.14159265f * alpha); // Sine.easeInOut
         if (alpha > 0.01f) {
             if (ln.outlined) {
                 g_gfx.drawOutlinedText(ox + 180.0f, 135.0f, ln.text, ln.size, 0xffffff, 0x000000, 0.5f, 0.5f, 300.0f, alpha);

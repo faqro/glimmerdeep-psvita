@@ -20,15 +20,8 @@ namespace MenuScenes {
 
 namespace {
 
-uint32_t rarityDisplayColor(ItemRarity r, float animMs) {
-    if (r != ItemRarity::Secret) return Data::rarityColor(r);
-    float t = 0.5f + 0.5f * std::sin(animMs * 0.0042f);
-    int r0 = 0xff, g0 = 0xe0, b0 = 0x66;
-    int r1 = 0xff, g1 = 0x8c, b1 = 0x1a;
-    int rr = static_cast<int>(r0 + (r1 - r0) * t);
-    int gg = static_cast<int>(g0 + (g1 - g0) * t);
-    int bb = static_cast<int>(b0 + (b1 - b0) * t);
-    return (static_cast<uint32_t>(rr) << 16) | (static_cast<uint32_t>(gg) << 8) | static_cast<uint32_t>(bb);
+inline bool hitRect(float px, float py, float cx, float cy, float w, float h) {
+    return px >= cx - w * 0.5f && px <= cx + w * 0.5f && py >= cy - h * 0.5f && py <= cy + h * 0.5f;
 }
 
 void drawButton(float cx, float cy, float w, float h, const std::string& label, bool focused, uint32_t txtCol = 0xffffff) {
@@ -47,6 +40,21 @@ struct Firefly { float x, y, vx, vy, phase; };
 std::vector<Firefly> s_fireflies;
 float s_menuAnimMs = 0.0f;
 int s_menuFocus = 0; // 0..5 right buttons, 6=NAME, 7=SKINS, 8=PETS
+
+// The handheld has a single controller, so the LOCAL CO-OP button (index 3) is hidden; the party menu itself is kept for devices with several controllers.
+constexpr bool LOCAL_COOP_ENABLED = false;
+constexpr int LOCAL_COOP_BUTTON = 3;
+bool menuButtonVisible(int i) { return LOCAL_COOP_ENABLED || i != LOCAL_COOP_BUTTON; }
+int stepMenuButton(int i, int dir) {
+    do { i = (i + dir + 6) % 6; } while (!menuButtonVisible(i));
+    return i;
+}
+float menuButtonY(int i) {
+    int slot = 0;
+    for (int k = 0; k < i; ++k) if (menuButtonVisible(k)) ++slot;
+    const int count = LOCAL_COOP_ENABLED ? 6 : 5;
+    return 84.0f + (6 - count) * 11.0f + static_cast<float>(slot) * 22.0f;
+}
 bool s_joinModalOpen = false;
 int s_modalFocus = 0; // 0=CODE, 1=JOIN, 2=CANCEL
 std::string s_joinCode;
@@ -169,7 +177,6 @@ void enterMenu() {
     g_localCoopPlayers.clear();
 
     s_menuAnimMs = 0.0f;
-    s_menuFocus = 0;
     s_joinModalOpen = false;
     s_modalFocus = 0;
     s_joinCode.clear();
@@ -189,15 +196,16 @@ void enterMenu() {
 
 void updateMenu(float dt) {
     s_menuAnimMs += dt;
+    float ox = g_gfx.menuOffsetX();
 
     for (auto& f : s_fireflies) {
         f.x += f.vx * (dt / 1000.0f);
         f.y += f.vy * (dt / 1000.0f);
-        f.phase += dt * 0.004f;
-        if (f.x < 10.0f) f.x = 350.0f;
-        if (f.x > 350.0f) f.x = 10.0f;
-        if (f.y < 10.0f) f.y = 235.0f;
-        if (f.y > 235.0f) f.y = 10.0f;
+        f.phase += dt * 0.003f;
+        if (f.x < 8.0f) f.x = 352.0f;
+        if (f.x > 352.0f) f.x = 8.0f;
+        if (f.y < 8.0f) f.y = 262.0f;
+        if (f.y > 262.0f) f.y = 8.0f;
     }
 
     if (s_menuVkb.isVisible()) {
@@ -208,6 +216,18 @@ void updateMenu(float dt) {
     const auto& m = g_input.menu();
 
     if (s_joinModalOpen) {
+        if (m.pointerValid) {
+            if (hitRect(m.pointerX, m.pointerY, ox + 180.0f, 126.0f, 136.0f, 22.0f)) {
+                s_modalFocus = 0;
+                if (m.pointerClick) { openCodeKeyboard(); return; }
+            } else if (hitRect(m.pointerX, m.pointerY, ox + 132.0f, 164.0f, 82.0f, 20.0f)) {
+                s_modalFocus = 1;
+                if (m.pointerClick) { submitJoinCode(); return; }
+            } else if (hitRect(m.pointerX, m.pointerY, ox + 228.0f, 164.0f, 82.0f, 20.0f)) {
+                s_modalFocus = 2;
+                if (m.pointerClick) { s_joinModalOpen = false; g_audio.playSfx(SfxId::Hit); return; }
+            }
+        }
         if (m.back) {
             s_joinModalOpen = false;
             g_audio.playSfx(SfxId::Hit);
@@ -220,7 +240,7 @@ void updateMenu(float dt) {
             else if (s_modalFocus == 2) s_modalFocus = 1;
             g_audio.playSfx(SfxId::Swing);
         }
-        if (m.select) {
+        if (m.select && !m.pointerClick) {
             if (s_modalFocus == 0) openCodeKeyboard();
             else if (s_modalFocus == 1) submitJoinCode();
             else { s_joinModalOpen = false; g_audio.playSfx(SfxId::Hit); }
@@ -228,18 +248,42 @@ void updateMenu(float dt) {
         return;
     }
 
+    if (m.pointerValid) {
+        const float btnStep = 22.0f;
+        (void)btnStep;
+        for (int i = 0; i < 6; ++i) {
+            if (!menuButtonVisible(i)) continue;
+            float by = menuButtonY(i);
+            if (hitRect(m.pointerX, m.pointerY, ox + 256.0f, by, 142.0f, 19.0f)) {
+                s_menuFocus = i;
+                if (m.pointerClick) { activateMenuButton(i); return; }
+            }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 96.0f, 191.0f, 108.0f, 18.0f)) {
+            s_menuFocus = 6;
+            if (m.pointerClick) { activateMenuButton(6); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 66.0f, 152.0f, 54.0f, 16.0f) ||
+            hitRect(m.pointerX, m.pointerY, ox + 96.0f, 114.0f, 32.0f, 32.0f)) {
+            s_menuFocus = 7;
+            if (m.pointerClick) { activateMenuButton(7); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 126.0f, 152.0f, 54.0f, 16.0f)) {
+            s_menuFocus = 8;
+            if (m.pointerClick) { activateMenuButton(8); return; }
+        }
+    }
+
     if (m.nav != NavDir::None) {
         g_audio.playSfx(SfxId::Swing);
         if (m.nav == NavDir::Up) {
             if (s_menuFocus == 6) s_menuFocus = 7;
             else if (s_menuFocus == 7 || s_menuFocus == 8) s_menuFocus = 6;
-            else if (s_menuFocus == 0) s_menuFocus = 5;
-            else s_menuFocus--;
+            else s_menuFocus = stepMenuButton(s_menuFocus, -1);
         } else if (m.nav == NavDir::Down) {
             if (s_menuFocus == 7 || s_menuFocus == 8) s_menuFocus = 6;
             else if (s_menuFocus == 6) s_menuFocus = 7;
-            else if (s_menuFocus == 5) s_menuFocus = 0;
-            else s_menuFocus++;
+            else s_menuFocus = stepMenuButton(s_menuFocus, 1);
         } else if (m.nav == NavDir::Left) {
             if (s_menuFocus < 6) s_menuFocus = (s_menuFocus <= 2) ? 8 : 6;
             else if (s_menuFocus == 8) s_menuFocus = 7;
@@ -250,7 +294,7 @@ void updateMenu(float dt) {
         }
     }
 
-    if (m.select) {
+    if (m.select && !m.pointerClick) {
         activateMenuButton(s_menuFocus);
     }
 }
@@ -266,7 +310,7 @@ void renderMenu() {
 
     for (size_t i = 0; i < s_fireflies.size(); ++i) {
         const auto& f = s_fireflies[i];
-        float a = 0.4f + 0.4f * std::sin(f.phase);
+        float a = 0.35f + 0.45f * std::fabs(std::sin(f.phase));
         g_gfx.drawSprite(Assets::TexId::particle_spark, ox + f.x, f.y, 0, 1.0f, 1.0f, 0.0f,
                          (i % 2 == 0) ? 0xf49ac1u : 0x66ffd9u, a);
     }
@@ -279,7 +323,8 @@ void renderMenu() {
     g_gfx.fillEllipse(ox + 96.0f, 132.0f, 23.0f, 7.0f, 0x261f47, 1.0f);
     g_gfx.strokeEllipse(ox + 96.0f, 132.0f, 23.0f, 7.0f, 1.0f, 0x6c5bb3, 1.0f);
 
-    float glowAlpha = 0.18f + 0.14f * (0.5f + 0.5f * std::sin(s_menuAnimMs * 0.0035f));
+    float glowTri = std::fabs(std::fmod(s_menuAnimMs, 3600.0f) / 1800.0f - 1.0f);
+    float glowAlpha = 0.18f + 0.14f * (1.0f - glowTri);
     g_gfx.drawSprite(Assets::TexId::glow_soft, ox + 96.0f, 114.0f, 0, 1.8f, 1.8f, 0.0f, 0x66ffd9, glowAlpha,
                      false, 0.5f, 0.5f, BlendMode::Additive);
 
@@ -308,15 +353,16 @@ void renderMenu() {
         "PLAY SOLO", "CREATE CO-OP", "JOIN CO-OP", "LOCAL CO-OP", "JOURNAL", "SETTINGS"
     };
     for (int i = 0; i < 6; ++i) {
-        drawButton(ox + 256.0f, 84.0f + static_cast<float>(i) * 22.0f, 142.0f, 19.0f, labels[i], s_menuFocus == i);
+        if (!menuButtonVisible(i)) continue;
+        drawButton(ox + 256.0f, menuButtonY(i), 142.0f, 19.0f, labels[i], s_menuFocus == i);
     }
 
     if (g_save.settings().showControlHints) {
         g_gfx.fillRect(0.0f, 234.0f, vw, 28.0f, 0x0b0917, 0.72f);
-        g_gfx.drawText(ox + 180.0f, 246.0f, "Stick / D-Pad: Navigate | Cross: Select | Circle: Back",
-                       8.0f, 0x7e71b8, 0.5f, 0.5f, 336.0f);
+        g_gfx.drawText(ox + 180.0f, 246.0f, "Touch / Stick / D-Pad: Navigate | Cross: Select | Circle: Back",
+                       8.0f, 0x7e71b8, 0.5f, 0.5f, 440.0f);
     }
-    g_gfx.drawText(g_gfx.isWidescreen() ? (vw - 6.0f) : 354.0f, 265.0f, "v1.10.2", 8.0f, 0x6c5bb3, 1.0f, 1.0f);
+    g_gfx.drawText(g_gfx.isWidescreen() ? (vw - 6.0f) : 354.0f, 265.0f, "v1.10.3", 8.0f, 0x6c5bb3, 1.0f, 1.0f);
 
     if (s_joinModalOpen) {
         g_gfx.fillRect(0.0f, 0.0f, vw, 270.0f, 0x0b0917, 0.78f);
@@ -380,6 +426,31 @@ void updateSkins(float dt) {
         }
     };
 
+    if (m.pointerValid) {
+        const float ox = g_gfx.menuOffsetX();
+        for (int i = 0; i < count; ++i) {
+            float cx = ox + 57.0f + static_cast<float>(i % 4) * 82.0f;
+            float cy = 68.0f + static_cast<float>(i / 4) * 59.0f;
+            if (hitRect(m.pointerX, m.pointerY, cx, cy, 76.0f, 52.0f)) {
+                s_skinFocusArea = 0;
+                s_skinGridIdx = i;
+                if (m.pointerClick) { selectSkin(i); return; }
+            }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 56.0f, 246.0f, 68.0f, 18.0f)) {
+            s_skinFocusArea = 1; s_skinNavIdx = 0;
+            if (m.pointerClick) { onPrev(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 212.0f, 246.0f, 68.0f, 18.0f)) {
+            s_skinFocusArea = 1; s_skinNavIdx = 1;
+            if (m.pointerClick) { onNext(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 306.0f, 246.0f, 76.0f, 18.0f)) {
+            s_skinFocusArea = 1; s_skinNavIdx = 2;
+            if (m.pointerClick) { onBack(); return; }
+        }
+    }
+
     if (m.back) { onBack(); return; }
     if (m.prevTab) { onPrev(); return; }
     if (m.nextTab) { onNext(); return; }
@@ -406,7 +477,7 @@ void updateSkins(float dt) {
         }
     }
 
-    if (m.select) {
+    if (m.select && !m.pointerClick) {
         if (s_skinFocusArea == 0) selectSkin(s_skinGridIdx);
         else if (s_skinNavIdx == 0) onPrev();
         else if (s_skinNavIdx == 1) onNext();
@@ -510,6 +581,31 @@ void updatePets(float dt) {
         }
     };
 
+    if (m.pointerValid) {
+        const float ox = g_gfx.menuOffsetX();
+        for (int i = 0; i < count; ++i) {
+            float cx = ox + 57.0f + static_cast<float>(i % 4) * 82.0f;
+            float cy = 66.0f + static_cast<float>(i / 4) * 56.0f;
+            if (hitRect(m.pointerX, m.pointerY, cx, cy, 76.0f, 50.0f)) {
+                s_petFocusArea = 0;
+                s_petGridIdx = i;
+                if (m.pointerClick) { selectPet(i); return; }
+            }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 56.0f, 248.0f, 68.0f, 18.0f)) {
+            s_petFocusArea = 1; s_petNavIdx = 0;
+            if (m.pointerClick) { onPrev(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 212.0f, 248.0f, 68.0f, 18.0f)) {
+            s_petFocusArea = 1; s_petNavIdx = 1;
+            if (m.pointerClick) { onNext(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 306.0f, 248.0f, 76.0f, 18.0f)) {
+            s_petFocusArea = 1; s_petNavIdx = 2;
+            if (m.pointerClick) { onBack(); return; }
+        }
+    }
+
     if (m.back) { onBack(); return; }
     if (m.prevTab) { onPrev(); return; }
     if (m.nextTab) { onNext(); return; }
@@ -536,7 +632,7 @@ void updatePets(float dt) {
         }
     }
 
-    if (m.select) {
+    if (m.select && !m.pointerClick) {
         if (s_petFocusArea == 0) selectPet(s_petGridIdx);
         else if (s_petNavIdx == 0) onPrev();
         else if (s_petNavIdx == 1) onNext();
@@ -628,7 +724,6 @@ void rebuildJournalEntries() {
     if (s_jCat == JCat::Enemies) {
         for (int i = 0; i < Data::ENEMY_COUNT; ++i) {
             const auto& e = Data::ENEMIES[i];
-            if (std::string(e.id) == "tutorial_dummy") continue;
             bool d = g_save.isEnemyDiscovered(e.id);
             char det[96];
             std::snprintf(det, sizeof(det), "HP %d | DMG %d | %s", e.hp, e.damage, Data::enemyBehaviorName(e.behavior));
@@ -669,9 +764,19 @@ void rebuildJournalEntries() {
         auto byRarity = [](const JEntry& a, const JEntry& b) {
             return static_cast<int>(a.rarity) < static_cast<int>(b.rarity);
         };
-        std::stable_sort(disc.begin(), disc.end(), byRarity);
         std::stable_sort(undisc.begin(), undisc.end(), byRarity);
     }
+    // Discovered entries follow discovery order (items: rarity first, then discovery order), as in Phaser
+    const auto& order = (s_jCat == JCat::Enemies) ? g_save.discoveredEnemies()
+                      : (s_jCat == JCat::Bosses)  ? g_save.discoveredBosses() : g_save.discoveredItems();
+    auto orderOf = [&order](const std::string& id) {
+        return static_cast<int>(std::find(order.begin(), order.end(), id) - order.begin());
+    };
+    const bool byItemRarity = (s_jCat == JCat::Items);
+    std::stable_sort(disc.begin(), disc.end(), [&](const JEntry& a, const JEntry& b) {
+        if (byItemRarity && a.rarity != b.rarity) return static_cast<int>(a.rarity) < static_cast<int>(b.rarity);
+        return orderOf(a.id) < orderOf(b.id);
+    });
     s_jEntries.insert(s_jEntries.end(), disc.begin(), disc.end());
     s_jEntries.insert(s_jEntries.end(), undisc.begin(), undisc.end());
 }
@@ -711,6 +816,37 @@ void updateJournal(float dt) {
         g_audio.playSfx(SfxId::Hit);
         g_scenes.goMenu();
     };
+
+    if (m.pointerValid) {
+        const float ox = g_gfx.menuOffsetX();
+        const float tabXs[3] = { 64.0f, 180.0f, 296.0f };
+        for (int t = 0; t < 3; ++t) {
+            if (hitRect(m.pointerX, m.pointerY, ox + tabXs[t], 38.0f, 104.0f, 18.0f)) {
+                s_jArea = 0;
+                if (m.pointerClick) { setCat(static_cast<JCat>(t)); return; }
+            }
+        }
+        for (int i = 0; i < pageCount; ++i) {
+            float cx = ox + ((i % 2 == 0) ? 96.0f : 264.0f);
+            float cy = 74.0f + static_cast<float>(i / 2) * 31.0f;
+            if (hitRect(m.pointerX, m.pointerY, cx, cy, 156.0f, 26.0f)) {
+                s_jArea = 1;
+                if (m.pointerClick) { g_audio.playSfx(SfxId::Swing); s_jSel = start + i; return; }
+            }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 56.0f, 248.0f, 68.0f, 18.0f)) {
+            s_jArea = 2; s_jNavIdx = 0;
+            if (m.pointerClick) { onPrev(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 212.0f, 248.0f, 68.0f, 18.0f)) {
+            s_jArea = 2; s_jNavIdx = 1;
+            if (m.pointerClick) { onNext(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 306.0f, 248.0f, 76.0f, 18.0f)) {
+            s_jArea = 2; s_jNavIdx = 2;
+            if (m.pointerClick) { onBack(); return; }
+        }
+    }
 
     if (m.back) { onBack(); return; }
     if (m.prevTab) { setCat(static_cast<JCat>((static_cast<int>(s_jCat) + 2) % 3)); return; }
@@ -754,7 +890,7 @@ void updateJournal(float dt) {
         }
     }
 
-    if (m.select && s_jArea == 2) {
+    if (m.select && !m.pointerClick && s_jArea == 2) {
         if (s_jNavIdx == 0) onPrev();
         else if (s_jNavIdx == 1) onNext();
         else onBack();
@@ -810,9 +946,10 @@ void renderJournal() {
             g_gfx.drawSprite(tid, cx - 62.0f, cy, 0, sc, sc, 0.0f,
                              e.discovered ? 0xffffffu : 0x0b0917u, e.discovered ? 1.0f : 0.85f);
         }
-        uint32_t lcol = e.hasRarity ? rarityDisplayColor(e.rarity, s_jAnimMs)
+        uint32_t lcol = e.hasRarity ? Data::rarityDisplayColor(e.rarity, s_jAnimMs)
                                     : (e.discovered ? (sel ? 0xffe066u : 0xffffffu) : 0x6c5bb3u);
-        g_gfx.drawText(cx - 44.0f, cy, e.discovered ? e.name : "???", 8.0f, lcol, 0.0f, 0.5f, 114.0f);
+        float lalpha = e.hasRarity ? Data::rarityDisplayAlpha(e.rarity, s_jAnimMs) : 1.0f;
+        g_gfx.drawText(cx - 44.0f, cy, e.discovered ? e.name : "???", 8.0f, lcol, 0.0f, 0.5f, 114.0f, lalpha);
     }
 
     // Detail Panel
@@ -827,8 +964,9 @@ void renderJournal() {
             g_gfx.drawSprite(tid, ox + 30.0f, 212.0f, 0, sc, sc, 0.0f,
                              e.discovered ? 0xffffffu : 0x0b0917u, e.discovered ? 1.0f : 0.85f);
         }
-        uint32_t tcol = e.hasRarity ? rarityDisplayColor(e.rarity, s_jAnimMs) : (e.discovered ? 0xffe066u : 0x6c5bb3u);
-        g_gfx.drawText(ox + 50.0f, 204.0f, e.discovered ? e.name : "???", 8.0f, tcol, 0.0f, 0.5f, 290.0f);
+        uint32_t tcol = e.hasRarity ? Data::rarityDisplayColor(e.rarity, s_jAnimMs) : (e.discovered ? 0xffe066u : 0x6c5bb3u);
+        float talpha = e.hasRarity ? Data::rarityDisplayAlpha(e.rarity, s_jAnimMs) : 1.0f;
+        g_gfx.drawText(ox + 50.0f, 204.0f, e.discovered ? e.name : "???", 8.0f, tcol, 0.0f, 0.5f, 290.0f, talpha);
         g_gfx.drawText(ox + 50.0f, 219.0f, e.discovered ? e.detail : "Not yet encountered.",
                        8.0f, e.discovered ? 0xb8a1ffu : 0x7e71b8u, 0.0f, 0.5f, 290.0f);
     }
@@ -952,9 +1090,10 @@ void enterSettings() {
 
 void updateSettings(float) {
     const auto& m = g_input.menu();
+    float ox = g_gfx.menuOffsetX();
 
     if (s_creditsModal) {
-        if (m.back || m.select) {
+        if (m.back || m.select || m.pointerClick) {
             g_audio.playSfx(SfxId::Hit);
             s_creditsModal = false;
         }
@@ -963,6 +1102,7 @@ void updateSettings(float) {
 
     auto rows = getSettingsRows();
     int visibleRows = 6;
+    int maxScroll = std::max(0, static_cast<int>(rows.size()) - visibleRows);
 
     auto selectTab = [&](STab t) {
         if (s_sTab == t) return;
@@ -972,6 +1112,66 @@ void updateSettings(float) {
         s_sScroll = 0;
         s_sArea = 1;
     };
+
+    if (m.pointerValid) {
+        const float txs[3] = { 72.0f, 180.0f, 288.0f };
+        for (int t = 0; t < 3; ++t) {
+            if (hitRect(m.pointerX, m.pointerY, ox + txs[t], 38.0f, 96.0f, 18.0f)) {
+                s_sArea = 0;
+                if (m.pointerClick) { selectTab(static_cast<STab>(t)); return; }
+            }
+        }
+        if (s_sTab == STab::Controls) {
+            if (hitRect(m.pointerX, m.pointerY, ox + 100.0f, 68.0f, 22.0f, 16.0f)) {
+                s_sArea = 1;
+                if (m.pointerClick) { g_audio.playSfx(SfxId::Pickup); s_sSchemeView = (s_sSchemeView + 2) % 3; return; }
+            }
+            if (hitRect(m.pointerX, m.pointerY, ox + 260.0f, 68.0f, 22.0f, 16.0f)) {
+                s_sArea = 1;
+                if (m.pointerClick) { g_audio.playSfx(SfxId::Pickup); s_sSchemeView = (s_sSchemeView + 1) % 3; return; }
+            }
+            if (hitRect(m.pointerX, m.pointerY, ox + 180.0f, 212.0f, 220.0f, 16.0f)) {
+                s_sArea = 1;
+                if (m.pointerClick) {
+                    g_audio.playSfx(SfxId::Pickup);
+                    g_save.settings().preferredScheme = s_sSchemeView;
+                    g_save.save();
+                    return;
+                }
+            }
+        } else {
+            int nShow = std::min(visibleRows, static_cast<int>(rows.size()) - s_sScroll);
+            for (int i = 0; i < nShow; ++i) {
+                int rIdx = s_sScroll + i;
+                float ry = 89.0f + static_cast<float>(i) * 23.0f;
+                float rw = (maxScroll > 0) ? 292.0f : 304.0f;
+                float rx = (maxScroll > 0) ? 174.0f : 180.0f;
+                if (hitRect(m.pointerX, m.pointerY, ox + rx, ry, rw, 19.0f)) {
+                    s_sArea = 1;
+                    s_sRow = rIdx;
+                    if (m.pointerClick) {
+                        rows[rIdx].onChange(1);
+                        return;
+                    }
+                }
+            }
+            if (maxScroll > 0 && hitRect(m.pointerX, m.pointerY, ox + 334.0f, 148.0f, 18.0f, 140.0f)) {
+                if (m.pointerClick) {
+                    float t = (m.pointerY - 78.0f) / 140.0f;
+                    s_sScroll = std::max(0, std::min(maxScroll, static_cast<int>(std::round(t * maxScroll))));
+                    return;
+                }
+            }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 124.0f, 248.0f, 96.0f, 18.0f)) {
+            s_sArea = 2; s_sBottom = 0;
+            if (m.pointerClick) { g_audio.playSfx(SfxId::Hit); g_scenes.goMenu(); return; }
+        }
+        if (hitRect(m.pointerX, m.pointerY, ox + 236.0f, 248.0f, 96.0f, 18.0f)) {
+            s_sArea = 2; s_sBottom = 1;
+            if (m.pointerClick) { g_audio.playSfx(SfxId::Pickup); s_creditsModal = true; return; }
+        }
+    }
 
     if (m.back) { g_audio.playSfx(SfxId::Hit); g_scenes.goMenu(); return; }
     if (m.prevTab) { selectTab(static_cast<STab>((static_cast<int>(s_sTab) + 2) % 3)); return; }
@@ -1010,7 +1210,7 @@ void updateSettings(float) {
         }
     }
 
-    if (m.select) {
+    if (m.select && !m.pointerClick) {
         if (s_sArea == 1) {
             if (s_sTab == STab::Controls) {
                 g_audio.playSfx(SfxId::Pickup);
@@ -1062,32 +1262,63 @@ void renderSettings() {
         g_gfx.drawText(ox + 180.0f, 84.0f, InputManager::schemeDescription(sc), 8.0f, 0x66ffd9, 0.5f, 0.5f, 326.0f);
 
         struct Callout { GameAction act; const char* lbl; float y; };
-        const Callout leftCalls[4] = {
-            { GameAction::Attack, "ATTACK", 108.0f },
-            { GameAction::Dodge,  "DODGE",  126.0f },
-            { GameAction::Drop,   "DROP",   144.0f },
-            { GameAction::Map,    "MAP",    162.0f },
+        const Callout leftCalls[5] = {
+            { GameAction::Attack,    "ATTACK",    102.0f },
+            { GameAction::Secondary, "SECONDARY", 120.0f },
+            { GameAction::Dodge,     "DODGE",     138.0f },
+            { GameAction::Drop,      "DROP",      156.0f },
+            { GameAction::Map,       "MAP",       174.0f },
         };
         const Callout rightCalls[4] = {
-            { GameAction::Interact, "INTERACT",  108.0f },
-            { GameAction::PrevSlot, "PREV SLOT", 126.0f },
-            { GameAction::NextSlot, "NEXT SLOT", 144.0f },
-            { GameAction::Pause,    "PAUSE",     162.0f },
+            { GameAction::Interact, "INTERACT",  102.0f },
+            { GameAction::PrevSlot, "PREV SLOT", 120.0f },
+            { GameAction::NextSlot, "NEXT SLOT", 138.0f },
+            { GameAction::Pause,    "PAUSE",     156.0f },
         };
 
         for (const auto& c : leftCalls) {
-            g_gfx.drawSpriteKey(InputManager::iconForAction(sc, c.act), ox + 106.0f, c.y);
-            g_gfx.drawText(ox + 95.0f, c.y, c.lbl, 8.0f, 0xffffff, 1.0f, 0.5f);
+            g_gfx.drawText(ox + 100.0f, c.y, c.lbl, 8.0f, 0xffffff, 1.0f, 0.5f);
+            float ix = ox + 112.0f;
+            if (c.act == GameAction::Attack && InputManager::hasAltAttack(sc)) {
+                g_gfx.drawSpriteKey(InputManager::attackPrimaryIcon(sc), ix, c.y);
+                ix += 17.0f;
+            }
+            g_gfx.drawSpriteKey(InputManager::iconForAction(sc, c.act), ix, c.y);
         }
         for (const auto& c : rightCalls) {
-            g_gfx.drawSpriteKey(InputManager::iconForAction(sc, c.act), ox + 254.0f, c.y);
-            g_gfx.drawText(ox + 265.0f, c.y, c.lbl, 8.0f, 0xffffff, 0.0f, 0.5f);
+            g_gfx.drawSpriteKey(InputManager::iconForAction(sc, c.act), ox + 252.0f, c.y);
+            g_gfx.drawText(ox + 264.0f, c.y, c.lbl, 8.0f, 0xffffff, 0.0f, 0.5f);
         }
 
-        // Center silhouette
-        g_gfx.fillRect(ox + 140.0f, 118.0f, 80.0f, 36.0f, 0x100d24);
-        g_gfx.strokeRect(ox + 140.0f, 118.0f, 80.0f, 36.0f, 1.0f, 0x6c5bb3);
-        g_gfx.drawText(ox + 180.0f, 136.0f, InputManager::schemeLabel(sc), 8.0f, 0xf49ac1, 0.5f, 0.5f);
+        // Handheld silhouette: highlighted stick moves, the other aims
+        {
+            const float cx = ox + 180.0f, cy = 134.0f;
+            const bool moveRight = InputManager::movesWithRightStick(sc);
+            g_gfx.fillRect(cx - 40.0f, cy - 22.0f, 80.0f, 44.0f, 0x100d24);
+            g_gfx.strokeRect(cx - 40.0f, cy - 22.0f, 80.0f, 44.0f, 1.0f, 0x6c5bb3);
+            g_gfx.fillRect(cx - 20.0f, cy - 16.0f, 40.0f, 32.0f, 0x261f47);
+            g_gfx.strokeRect(cx - 20.0f, cy - 16.0f, 40.0f, 32.0f, 1.0f, 0x4a3b7d);
+            g_gfx.fillRect(cx - 40.0f, cy - 27.0f, 18.0f, 4.0f, 0x5d4e9e);
+            g_gfx.fillRect(cx + 22.0f, cy - 27.0f, 18.0f, 4.0f, 0x5d4e9e);
+            g_gfx.drawText(cx - 31.0f, cy - 31.0f, "L1", 6.0f, 0xb8a1ff, 0.5f, 0.5f);
+            g_gfx.drawText(cx + 31.0f, cy - 31.0f, "R1", 6.0f, 0xb8a1ff, 0.5f, 0.5f);
+            // D-pad and face buttons
+            g_gfx.fillRect(cx - 34.0f, cy - 10.0f, 10.0f, 3.0f, 0x6c5bb3);
+            g_gfx.fillRect(cx - 30.5f, cy - 13.5f, 3.0f, 10.0f, 0x6c5bb3);
+            const float fx = cx + 30.0f, fy = cy - 8.0f;
+            g_gfx.fillCircle(fx, fy - 5.0f, 2.0f, 0x4ade80);
+            g_gfx.fillCircle(fx + 5.0f, fy, 2.0f, 0xff5d8f);
+            g_gfx.fillCircle(fx, fy + 5.0f, 2.0f, 0x6ef3ff);
+            g_gfx.fillCircle(fx - 5.0f, fy, 2.0f, 0xf49ac1);
+            // Sticks
+            const float lsx = cx - 30.0f, rsx = cx + 30.0f, sy = cy + 11.0f;
+            g_gfx.fillCircle(lsx, sy, 5.0f, moveRight ? 0x2e2459 : 0xffe066);
+            g_gfx.fillCircle(rsx, sy, 5.0f, moveRight ? 0xffe066 : 0x2e2459);
+            g_gfx.strokeCircle(lsx, sy, 5.0f, 1.0f, 0x6c5bb3);
+            g_gfx.strokeCircle(rsx, sy, 5.0f, 1.0f, 0x6c5bb3);
+            g_gfx.drawText(lsx, sy + 16.0f, moveRight ? "AIM" : "MOVE", 6.0f, moveRight ? 0xb8a1ff : 0xffe066, 0.5f, 0.5f);
+            g_gfx.drawText(rsx, sy + 16.0f, moveRight ? "MOVE" : "AIM", 6.0f, moveRight ? 0xffe066 : 0xb8a1ff, 0.5f, 0.5f);
+        }
 
         const bool isCurrent = (g_save.settings().preferredScheme == s_sSchemeView);
         g_gfx.drawText(ox + 180.0f, 212.0f, isCurrent ? "IN USE (SOLO / ONLINE)" : "CROSS: USE THIS LAYOUT", 8.0f,

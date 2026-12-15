@@ -1,11 +1,21 @@
 #include "scenes/game_internal.hpp"
+#include "net/snapshot_json.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 
 namespace GameSceneMod {
 
 GameCtx g_game;
+
+std::string makeUid(const char* prefix) {
+    int64_t ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+    char buf[96];
+    std::snprintf(buf, sizeof(buf), "_%u_%d", static_cast<unsigned>(ms & 0xffffffffu), std::rand() % 9999);
+    return std::string(prefix) + "_" + g_net.localPeerId + buf;
+}
 
 namespace {
 
@@ -27,31 +37,47 @@ void initFloorWeather() {
     g_game.rainDrops.clear();
     g_game.rainSplashes.clear();
     g_game.windStreaks.clear();
+    std::vector<std::pair<int, int>> rooms;
     for (int gy = 0; gy < 6; ++gy) {
         for (int gx = 0; gx < 6; ++gx) {
-            if (!g_game.floor.rooms[gy][gx].exists) continue;
-            char k[16];
-            std::snprintf(k, sizeof(k), "%d,%d", gx, gy);
-            SeededRandom rng(deriveSeed(g_game.floorSeed, gx + 31, gy + 73));
-            g_game.roomWeatherOffsets[k] = static_cast<float>(rng.integer(0, 59999));
-            g_game.roomWindTimers[k] = static_cast<float>(rng.integer(20000, 40000));
+            if (g_game.floor.rooms[gy][gx].exists) rooms.push_back({ gx, gy });
         }
+    }
+    SeededRandom rng(g_game.floorSeed + static_cast<uint32_t>(g_game.levelIndex * 997 + 17));
+    auto keyOf = [](const std::pair<int, int>& r) {
+        char k[16];
+        std::snprintf(k, sizeof(k), "%d,%d", r.first, r.second);
+        return std::string(k);
+    };
+    if (g_game.levelIndex == 5 && !rooms.empty()) {
+        std::vector<std::pair<int, int>> shuffled = rooms;
+        for (int i = static_cast<int>(shuffled.size()) - 1; i > 0; --i) {
+            int j = rng.integer(0, i);
+            std::swap(shuffled[i], shuffled[j]);
+        }
+        int rainyCount = std::max(1, static_cast<int>(std::floor(static_cast<double>(shuffled.size()) / 4.0 + 0.5)));
+        for (int idx = 0; idx < static_cast<int>(shuffled.size()); ++idx) {
+            g_game.roomWeatherOffsets[keyOf(shuffled[idx])] =
+                static_cast<float>(idx < rainyCount ? rng.integer(0, 12000) : rng.integer(15000, 59000));
+        }
+    }
+    if (g_game.levelIndex == 1) {
+        for (const auto& r : rooms) g_game.roomWindTimers[keyOf(r)] = static_cast<float>(rng.integer(10000, 30000));
     }
 }
 
 bool isRoomAcidRainActive(int gx, int gy) {
     if (g_game.levelIndex != 5) return false;
-    if (g_game.currentRoom && g_game.currentRoom->type == RoomType::Boss) return false;
     char k[16];
     std::snprintf(k, sizeof(k), "%d,%d", gx, gy);
     auto it = g_game.roomWeatherOffsets.find(k);
-    float off = (it != g_game.roomWeatherOffsets.end()) ? it->second : 0.0f;
+    float off = (it != g_game.roomWeatherOffsets.end()) ? it->second : 15000.0f;
     float phase = std::fmod(g_game.floorWeatherElapsedMs + off, 60000.0f);
     return phase < 15000.0f;
 }
 
 bool isAcidLavaFloor() {
-    return g_game.levelIndex == 3;
+    return g_game.levelIndex == 2 || g_game.levelIndex == 3;
 }
 
 void spawnWindGustVisuals() {
@@ -160,76 +186,231 @@ void updateFloorWeather(float dt) {
     }
 }
 
-void updatePetSingle(ActivePet& pet, float ox, float oy, bool ownerFlipX, float dt) {
+// Pet pathing helpers: same tile/box rules as Phaser's isPetOverFloor and getSkeletonPathWaypoint (hazards always avoided)
+static bool petOverFloor(float x, float y) {
+    if (x < 18.0f || x > g_game.roomWidthPx - 18.0f || y < 18.0f || y > g_game.roomHeightPx - 18.0f) return false;
+    for (const auto& t : g_game.solidWallTiles) {
+        if (std::fabs(x - (t.first * 16.0f + 8.0f)) < 10.0f && std::fabs(y - (t.second * 16.0f + 8.0f)) < 10.0f) return false;
+    }
+    for (const auto& c : g_game.crates) {
+        if (c.alive && std::fabs(x - c.x) < 10.0f && std::fabs(y - c.y) < 10.0f) return false;
+    }
+    if (g_game.currentRoom) {
+        for (const auto& b : g_game.currentRoom->puzzleBlocks) {
+            if (std::fabs(x - (b.tx * 16.0f + 8.0f)) < 10.0f && std::fabs(y - (b.ty * 16.0f + 8.0f)) < 10.0f) return false;
+        }
+    }
+    for (const auto& h : g_game.hazards) {
+        if (std::hypot(x - h.x, y - h.y) < 9.0f) return false;
+    }
+    return true;
+}
+
+static bool petClearLine(float x1, float y1, float x2, float y2) {
+    for (const auto& h : g_game.hazards) {
+        if (std::fabs(x2 - h.x) < 11.0f && std::fabs(y2 - h.y) < 11.0f) return false;
+    }
+    float dist = std::hypot(x2 - x1, y2 - y1);
+    if (dist <= 6.0f) return true;
+    int steps = static_cast<int>(std::ceil(dist / 6.0f));
+    float maxX = static_cast<float>(g_game.roomWidthPx) - 20.0f, maxY = static_cast<float>(g_game.roomHeightPx) - 20.0f;
+    for (int s = 1; s < steps; ++s) {
+        float t = static_cast<float>(s) / steps;
+        float px = x1 + (x2 - x1) * t, py = y1 + (y2 - y1) * t;
+        if (px < 20.0f || px > maxX || py < 20.0f || py > maxY) return false;
+        for (const auto& w : g_game.solidWallTiles) {
+            if (std::fabs(px - (w.first * 16.0f + 8.0f)) < 11.0f && std::fabs(py - (w.second * 16.0f + 8.0f)) < 11.0f) return false;
+        }
+        for (const auto& c : g_game.crates) {
+            if (c.alive && std::fabs(px - c.x) < 11.0f && std::fabs(py - c.y) < 11.0f) return false;
+        }
+        if (g_game.currentRoom) {
+            for (const auto& b : g_game.currentRoom->puzzleBlocks) {
+                if (std::fabs(px - (b.tx * 16.0f + 8.0f)) < 11.0f && std::fabs(py - (b.ty * 16.0f + 8.0f)) < 11.0f) return false;
+            }
+        }
+        for (const auto& h : g_game.hazards) {
+            if (std::fabs(px - h.x) < 11.0f && std::fabs(py - h.y) < 11.0f) return false;
+        }
+    }
+    return true;
+}
+
+static void petPathWaypoint(float fromX, float fromY, float toX, float toY, float& outX, float& outY) {
+    if (petClearLine(fromX, fromY, toX, toY)) { outX = toX; outY = toY; return; }
+    const int cols = std::max(11, static_cast<int>(std::lround(g_game.roomWidthPx / 16.0f)));
+    const int rows = std::max(11, static_cast<int>(std::lround(g_game.roomHeightPx / 16.0f)));
+    std::vector<char> blocked(static_cast<size_t>(cols) * rows, 0);
+    for (int ty = 0; ty < rows; ++ty) {
+        for (int tx = 0; tx < cols; ++tx) {
+            if (tx == 0 || tx == cols - 1 || ty == 0 || ty == rows - 1) blocked[ty * cols + tx] = 1;
+        }
+    }
+    auto mark = [&](float wx, float wy) {
+        int tx = std::max(0, std::min(cols - 1, static_cast<int>(std::floor(wx / 16.0f))));
+        int ty = std::max(0, std::min(rows - 1, static_cast<int>(std::floor(wy / 16.0f))));
+        blocked[ty * cols + tx] = 1;
+    };
+    for (const auto& w : g_game.solidWallTiles) mark(w.first * 16.0f + 8.0f, w.second * 16.0f + 8.0f);
+    for (const auto& c : g_game.crates) if (c.alive) mark(c.x, c.y);
+    if (g_game.currentRoom) {
+        for (const auto& b : g_game.currentRoom->puzzleBlocks) mark(b.tx * 16.0f + 8.0f, b.ty * 16.0f + 8.0f);
+    }
+    for (const auto& h : g_game.hazards) mark(h.x, h.y);
+
+    auto clampi = [](int v, int lo, int hi) { return std::max(lo, std::min(hi, v)); };
+    int sx = clampi(static_cast<int>(std::floor(fromX / 16.0f)), 1, cols - 2);
+    int sy = clampi(static_cast<int>(std::floor(fromY / 16.0f)), 1, rows - 2);
+    int gx = clampi(static_cast<int>(std::floor(toX / 16.0f)), 1, cols - 2);
+    int gy = clampi(static_cast<int>(std::floor(toY / 16.0f)), 1, rows - 2);
+    if (sx == gx && sy == gy) { outX = toX; outY = toY; return; }
+
+    std::vector<int> parent(static_cast<size_t>(cols) * rows, -1);
+    const int startIdx = sy * cols + sx, goalIdx = gy * cols + gx;
+    parent[startIdx] = startIdx;
+    std::vector<int> queue;
+    queue.push_back(startIdx);
+    size_t head = 0;
+    int bestIdx = startIdx;
+    int bestDist = std::abs(sx - gx) + std::abs(sy - gy);
+    static const int dirs[8][2] = { {1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1} };
+    bool found = false;
+    while (head < queue.size()) {
+        int cur = queue[head++];
+        if (cur == goalIdx) { found = true; break; }
+        int cx = cur % cols, cy = cur / cols;
+        for (const auto& d : dirs) {
+            int nx = cx + d[0], ny = cy + d[1];
+            if (nx < 1 || nx > cols - 2 || ny < 1 || ny > rows - 2) continue;
+            int nIdx = ny * cols + nx;
+            if (blocked[nIdx]) continue;
+            if (d[0] != 0 && d[1] != 0 && (blocked[cy * cols + nx] || blocked[ny * cols + cx])) continue;
+            if (parent[nIdx] != -1) continue;
+            parent[nIdx] = cur;
+            queue.push_back(nIdx);
+            int h = std::abs(nx - gx) + std::abs(ny - gy);
+            if (h < bestDist) { bestDist = h; bestIdx = nIdx; }
+        }
+    }
+    int trace = found ? goalIdx : bestIdx;
+    if (trace == startIdx) { outX = fromX; outY = fromY; return; }
+    while (parent[trace] != startIdx && parent[trace] != -1) trace = parent[trace];
+    outX = (trace % cols) * 16.0f + 8.0f;
+    outY = (trace / cols) * 16.0f + 8.0f;
+}
+
+static void petStepToward(ActivePet& pet, float tx, float ty, float speed, float sec, float maxStep) {
+    float a = std::atan2(ty - pet.y, tx - pet.x);
+    float step = std::min(maxStep, speed * sec);
+    pet.x += std::cos(a) * step;
+    pet.y += std::sin(a) * step;
+    if (std::fabs(std::cos(a)) > 0.15f) pet.facingLeft = std::cos(a) < 0.0f;
+}
+
+static std::vector<CarriedSkeleton> collectCarriedSkeletons() {
+    std::vector<CarriedSkeleton> out;
+    for (const auto& sk : g_game.skeletons) {
+        if (!sk.alive || sk.hp <= 0.0f) continue;
+        out.push_back({ sk.uid, sk.staffInstanceId, sk.ownerId, sk.hp, sk.maxHp, sk.formationIndex });
+    }
+    return out;
+}
+
+static void placePet(ActivePet& pet, float ownerX, float ownerY) {
+    pet.x = std::max(22.0f, std::min(std::max(22.0f, static_cast<float>(g_game.roomWidthPx) - 22.0f), ownerX - 14.0f));
+    pet.y = std::max(22.0f, std::min(std::max(22.0f, static_cast<float>(g_game.roomHeightPx) - 22.0f), ownerY + 6.0f));
+    pet.z = (pet.def && pet.def->moveStyle == Data::PetMoveStyle::Float) ? 5.0f : 0.0f;
+    pet.isFlying = false;
+    pet.hopTimerMs = 0.0f;
+}
+
+void updatePetSingle(ActivePet& pet, float ox, float oy, bool ownerFlipX, float dtMs) {
     if (!pet.active || !pet.def) return;
-    const auto* def = pet.def;
-    float behindX = ownerFlipX ? 14.0f : -14.0f;
-    float tx = ox + behindX;
-    float ty = oy + 5.0f;
-    float d = dist2(pet.x, pet.y, tx, ty);
-    // Pets never teleport to a distant owner; they are only placed beside the owner on room entry or respawn.
+    using Style = Data::PetMoveStyle;
+    const float sec = dtMs / 1000.0f;
+    const float time = g_game.elapsedMs;
+    const float roomW = static_cast<float>(g_game.roomWidthPx), roomH = static_cast<float>(g_game.roomHeightPx);
+    const float targetX = std::max(22.0f, std::min(std::max(22.0f, roomW - 22.0f), ox + (ownerFlipX ? 16.0f : -16.0f)));
+    const float targetY = std::max(22.0f, std::min(std::max(22.0f, roomH - 22.0f), oy + 6.0f));
 
-    bool moving = false;
-    float spd = def->speed;
-    float stopDist = (def->moveStyle == Data::PetMoveStyle::Dog || def->moveStyle == Data::PetMoveStyle::Crawl ||
-                      def->moveStyle == Data::PetMoveStyle::Slither) ? 10.0f : 7.0f;
-    if (def->moveStyle == Data::PetMoveStyle::Slither) spd = std::min(spd, 32.0f + d * 1.6f);
-    pet.visualY = 0.0f;
-    if (d > stopDist) {
-        float a = std::atan2(ty - pet.y, tx - pet.x);
-        float step = std::min(d - stopDist * 0.5f, spd * (dt / 1000.0f));
-        float nx = pet.x + std::cos(a) * step;
-        float ny = pet.y + std::sin(a) * step;
-        if (def->moveStyle == Data::PetMoveStyle::Bird || def->moveStyle == Data::PetMoveStyle::Float) {
-            pet.x = nx; pet.y = ny;
-        } else {
-            if (!isPointSolid(nx, pet.y, true)) pet.x = nx;
-            if (!isPointSolid(pet.x, ny, true)) pet.y = ny;
-        }
-        moving = true;
-        pet.facingLeft = std::cos(a) < -0.05f;
-    } else {
-        pet.facingLeft = ownerFlipX;
+    const Style style = pet.def->moveStyle;
+    const bool ground = style == Style::Cat || style == Style::Dog || style == Style::Hop || style == Style::Crawl || style == Style::Slither;
+    float safeX = targetX, safeY = targetY;
+    bool hasSafe = true;
+    if (ground && !petOverFloor(safeX, safeY)) {
+        if (petOverFloor(ox, oy)) { safeX = ox; safeY = oy; }
+        else hasSafe = false;
     }
 
-    pet.animTimerMs += dt;
-    if (def->moveStyle == Data::PetMoveStyle::Bird) {
-        pet.isFlying = moving || d > 12.0f;
-        if (pet.isFlying) {
-            pet.z = 5.0f + std::sin(g_game.elapsedMs * 0.01f) * 1.5f;
-            pet.frame = (static_cast<int>(pet.animTimerMs / 130.0f) % 2) + 1;
+    const float dist = std::hypot(safeX - pet.x, safeY - pet.y);
+    int frame = 0;
+    float visualY = 0.0f;
+
+    if (style == Style::Bird) {
+        bool onFloor = petOverFloor(pet.x, pet.y);
+        bool shouldFly = !onFloor || dist > 26.0f || (pet.isFlying && dist > 9.0f);
+        pet.isFlying = shouldFly;
+        if (shouldFly) {
+            float targetZ = 7.0f + std::sin(time * 0.009f) * 1.6f;
+            pet.z += (targetZ - pet.z) * std::min(1.0f, sec * 10.0f);
+            if (dist > 3.0f) petStepToward(pet, targetX, targetY, std::min(pet.def->speed, 44.0f + dist * 1.7f), sec, dist);
+            pet.animTimerMs += dtMs;
+            frame = (static_cast<int>(pet.animTimerMs / 110.0f) % 2 == 0) ? 1 : 2;
+        } else {
+            pet.z += (0.0f - pet.z) * std::min(1.0f, sec * 12.0f);
+            if (pet.z < 0.3f) pet.z = 0.0f;
+            frame = 0;
+        }
+    } else if (style == Style::Float) {
+        pet.z = 5.0f + std::sin(time * 0.005f + pet.x * 0.05f) * 2.0f;
+        if (dist > 8.0f) petStepToward(pet, targetX, targetY, std::min(pet.def->speed, 34.0f + dist * 1.4f), sec, dist);
+        pet.animTimerMs += dtMs;
+        frame = static_cast<int>(pet.animTimerMs / 220.0f) % 3;
+    } else if (style == Style::Hop) {
+        if (pet.hopTimerMs > 0.0f) {
+            pet.hopTimerMs = std::max(0.0f, pet.hopTimerMs - dtMs);
+            float progress = 1.0f - pet.hopTimerMs / 260.0f;
+            pet.z = std::sin(progress * PI_F) * 6.0f;
+            float wx = pet.x, wy = pet.y;
+            if (hasSafe) petPathWaypoint(pet.x, pet.y, safeX, safeY, wx, wy);
+            float wDist = std::hypot(wx - pet.x, wy - pet.y);
+            if (wDist > 2.0f) petStepToward(pet, wx, wy, pet.def->speed, sec, wDist);
+            frame = progress < 0.75f ? 1 : 2;
         } else {
             pet.z = 0.0f;
-            pet.frame = 0;
-        }
-    } else if (def->moveStyle == Data::PetMoveStyle::Float) {
-        pet.z = 4.0f + std::sin(g_game.elapsedMs * 0.005f) * 2.0f;
-        pet.frame = static_cast<int>(pet.animTimerMs / 240.0f) % 3;
-    } else if (def->moveStyle == Data::PetMoveStyle::Hop) {
-        if (moving) {
-            pet.hopTimerMs += dt;
-            float phase = std::fmod(pet.hopTimerMs, 340.0f) / 340.0f;
-            pet.z = std::sin(phase * PI_F) * 5.0f;
-            pet.frame = (phase < 0.7f) ? 1 : 2;
-        } else {
-            pet.z = 0.0f;
-            pet.frame = 0;
-        }
-    } else if (def->moveStyle == Data::PetMoveStyle::Crawl) {
-        pet.z = 0.0f;
-        pet.frame = moving ? ((static_cast<int>(pet.animTimerMs / 700.0f) % 2) + 1) : 0;
-    } else if (def->moveStyle == Data::PetMoveStyle::Slither) {
-        pet.z = 0.0f;
-        if (moving) {
-            pet.frame = static_cast<int>(pet.animTimerMs / 170.0f) % 3;
-            pet.visualY = std::sin(g_game.elapsedMs * 0.014f) * 1.2f;
-        } else {
-            pet.frame = 0;
+            pet.hopCooldownMs = std::max(0.0f, pet.hopCooldownMs - dtMs);
+            if (dist > 14.0f && pet.hopCooldownMs <= 0.0f) {
+                pet.hopTimerMs = 260.0f;
+                pet.hopCooldownMs = 170.0f;
+            }
+            frame = 0;
         }
     } else {
-        pet.z = 0.0f;
-        pet.frame = moving ? ((static_cast<int>(pet.animTimerMs / 140.0f) % 2) + 1) : 0;
+        if (dist > 10.0f && hasSafe) {
+            float wx, wy;
+            petPathWaypoint(pet.x, pet.y, safeX, safeY, wx, wy);
+            float wDist = std::hypot(wx - pet.x, wy - pet.y);
+            if (wDist > 1.0f) {
+                float spd = style == Style::Crawl ? pet.def->speed : std::min(pet.def->speed, 32.0f + dist * 1.6f);
+                petStepToward(pet, wx, wy, spd, sec, wDist);
+            }
+            float strideMs = style == Style::Cat ? 120.0f : style == Style::Crawl ? 700.0f : style == Style::Slither ? 170.0f : 155.0f;
+            pet.animTimerMs += dtMs;
+            if (style == Style::Slither) {
+                frame = static_cast<int>(pet.animTimerMs / strideMs) % 3;
+                pet.z = 0.0f;
+                visualY = std::sin(time * 0.014f) * 1.2f;
+            } else {
+                frame = (static_cast<int>(pet.animTimerMs / strideMs) % 2 == 0) ? 1 : 2;
+                pet.z = style == Style::Crawl ? 0.0f : std::fabs(std::sin(time * (style == Style::Cat ? 0.016f : 0.012f))) * 1.4f;
+            }
+        } else {
+            pet.z = 0.0f;
+            frame = 0;
+        }
     }
+    pet.frame = frame;
+    pet.visualY = visualY;
 }
 
 void updatePets(float dt) {
@@ -247,10 +428,11 @@ void updatePets(float dt) {
         auto& rp = kv.second;
         if (rp.snap.gx == g_game.currentRoom->gx && rp.snap.gy == g_game.currentRoom->gy && rp.pet.active) {
             // Entering the room or jumping in one update (a respawn) brings the pet along; otherwise it follows normally
-            if (!rp.pet.ownerSeen || dist2(rp.pet.lastOwnerX, rp.pet.lastOwnerY, rp.displayX, rp.displayY) > 64.0f) {
-                rp.pet.x = rp.displayX - 10.0f;
-                rp.pet.y = rp.displayY + 4.0f;
-                rp.pet.z = 0.0f;
+            if (!rp.pet.ownerSeen) {
+                placePet(rp.pet, rp.displayX, rp.displayY);
+            } else if (dist2(rp.pet.lastOwnerX, rp.pet.lastOwnerY, rp.displayX, rp.displayY) > 64.0f) {
+                rp.pet.x = rp.displayX;
+                rp.pet.y = rp.displayY;
             }
             rp.pet.ownerSeen = true;
             rp.pet.lastOwnerX = rp.displayX;
@@ -268,9 +450,8 @@ void spawnOrResetPlayerPet(float x, float y) {
     const auto* def = Data::findPet(pid);
     if (!def) return;
     g_game.playerPet.def = def;
-    g_game.playerPet.x = x - 12.0f;
-    g_game.playerPet.y = y + 4.0f;
     g_game.playerPet.active = true;
+    placePet(g_game.playerPet, x, y);
 }
 
 // Procedural obj_anvil (16x20 sprite from the Phaser PixelArtGenerator; not packed into the Wii atlas)
@@ -326,7 +507,7 @@ bool tryOpenAdjacentSecretWall(float x, float y) {
     if (!isNearClosedSecretWall(x, y)) return false;
     g_game.currentRoom->secretRevealed = true;
     g_audio.playSfx(SfxId::Unlock);
-    spawnParticles(x, y, 0xffe066, 12);
+    spawnParticlesKeep(x, y, 0xffe066, 12);
     showToast("Secret passage opened!", 0xffe066);
     auto& ps = g_game.curPlayer();
     loadRoom(g_game.currentRoom->gx, g_game.currentRoom->gy, ps.x, ps.y);
@@ -396,8 +577,7 @@ void triggerEventAltar(LocalPlayerActor& actor) {
             actor.state.shards -= 5;
             SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) + 77u);
             std::string itemId = Inventory::rollRandomItemId(rng);
-            char uid[40]; std::snprintf(uid, sizeof(uid), "well_%d", g_game.projSeq++);
-            spawnRoomLoot(uid, LootSpawnState::Kind::Item, 88.0f, 102.0f, itemId);
+            spawnRoomLoot(makeUid("well"), LootSpawnState::Kind::Item, 88.0f, 102.0f, itemId);
             g_audio.playSfx(SfxId::Pickup);
             showToast("Wishing Well granted a gift!", 0xffe066);
         } else {
@@ -410,8 +590,7 @@ void triggerEventAltar(LocalPlayerActor& actor) {
         actor.state.hp = std::max(1, actor.state.hp - 2);
         SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) + 99u);
         std::string itemId = Inventory::rollRandomItemId(rng);
-        char uid[40]; std::snprintf(uid, sizeof(uid), "altar_%d", g_game.projSeq++);
-        spawnRoomLoot(uid, LootSpawnState::Kind::Item, 88.0f, 102.0f, itemId);
+        spawnRoomLoot(makeUid("altar"), LootSpawnState::Kind::Item, 88.0f, 102.0f, itemId);
         g_audio.playSfx(SfxId::Hit);
         showToast("Sacrificed 2 HP for an item!", 0xff75c3);
     } else {
@@ -430,8 +609,7 @@ void dropActiveItem(LocalPlayerActor& actor) {
     item = InventoryItem{};
     float tx = actor.state.x + std::cos(actor.state.aimAngle) * 18.0f;
     float ty = actor.state.y + std::sin(actor.state.aimAngle) * 18.0f;
-    char uid[48]; std::snprintf(uid, sizeof(uid), "drop_%d_%d", actor.slotIndex, g_game.projSeq++);
-    spawnRoomLoot(uid, LootSpawnState::Kind::Item, tx, ty, copy.id, 1, copy.uses, true);
+    spawnRoomLoot(makeUid("drop"), LootSpawnState::Kind::Item, tx, ty, copy.id, 1, copy.uses, true);
     g_audio.playSfx(SfxId::Swing);
     showToast("Dropped " + copy.name, 0xb8a1ff);
 }
@@ -456,15 +634,12 @@ void handleInteract(LocalPlayerActor& actor) {
                 g_audio.playSfx(SfxId::Unlock);
                 SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) ^ static_cast<uint32_t>(std::rand()));
                 std::string itemId = l.itemId.empty() ? Inventory::rollRandomItemId(rng) : l.itemId;
-                char uid1[40]; std::snprintf(uid1, sizeof(uid1), "ch_itm_%d", g_game.projSeq++);
-                spawnRoomLoot(uid1, LootSpawnState::Kind::Item, l.x, l.y + 14.0f, itemId);
+                spawnRoomLoot(makeUid("ch_itm"), LootSpawnState::Kind::Item, l.x, l.y + 14.0f, itemId);
                 if (!l.bonusItemId.empty()) {
-                    char uid2[40]; std::snprintf(uid2, sizeof(uid2), "ch_itm2_%d", g_game.projSeq++);
-                    spawnRoomLoot(uid2, LootSpawnState::Kind::Item, l.x + 14.0f, l.y + 10.0f, l.bonusItemId);
+                    spawnRoomLoot(makeUid("ch_itm2"), LootSpawnState::Kind::Item, l.x + 14.0f, l.y + 10.0f, l.bonusItemId);
                 }
                 int extra = (g_game.floor.modifier == LevelModifierId::Starfall) ? 6 : 3;
-                char uid3[40]; std::snprintf(uid3, sizeof(uid3), "ch_sh_%d", g_game.projSeq++);
-                spawnRoomLoot(uid3, LootSpawnState::Kind::Shard, l.x - 14.0f, l.y + 8.0f, "", extra);
+                spawnRoomLoot(makeUid("ch_sh"), LootSpawnState::Kind::Shard, l.x - 14.0f, l.y + 8.0f, "", extra);
                 return;
             }
             if (l.kind == LootSpawnState::Kind::Item && !l.itemId.empty()) {
@@ -483,8 +658,7 @@ void handleInteract(LocalPlayerActor& actor) {
                 g_audio.playSfx(SfxId::Pickup);
                 showToast("Picked up " + ni.name, 0xffe066);
                 if (rep.valid) {
-                    char ruid[40]; std::snprintf(ruid, sizeof(ruid), "drop_%d", g_game.projSeq++);
-                    spawnRoomLoot(ruid, LootSpawnState::Kind::Item, px, py + 10.0f, rep.id, 1, rep.uses, true);
+                    spawnRoomLoot(makeUid("drop"), LootSpawnState::Kind::Item, px, py + 10.0f, rep.id, 1, rep.uses, true);
                 }
                 return;
             }
@@ -517,34 +691,43 @@ void handleInteract(LocalPlayerActor& actor) {
             spawnParticles(sx, sy, 0xff5d8f, 10);
 
             if (g_localCoopActive) {
-                for (auto& lp : g_game.localPlayers) {
-                    if (lp.state.downed) {
-                        lp.state.downed = false;
-                        lp.state.hp = std::max(1, lp.state.maxHp / 2);
-                        lp.invulnMs = 1500.0f;
-                        lp.state.gx = r.gx; lp.state.gy = r.gy;
-                        lp.state.x = sx; lp.state.y = sy + 12.0f;
-                        g_game.revivedAnyone = true;
-                        showToast("Shrine healed & revived " + lp.state.name + "!", 0x66ffd9);
-                        return;
-                    }
+                LocalPlayerActor* longest = nullptr;
+                for (auto& lp : g_game.localPlayers)
+                    if (lp.state.downed && (!longest || lp.state.downedTimerMs < longest->state.downedTimerMs)) longest = &lp;
+                if (longest) {
+                    g_game.revivedAnyone = true;
+                    int halfHp = std::max(1, longest->state.maxHp / 2);
+                    longest->state.downed = false;
+                    longest->state.hp = std::min(longest->state.maxHp, halfHp);
+                    longest->invulnMs = 1500.0f;
+                    longest->state.gx = r.gx; longest->state.gy = r.gy;
+                    longest->state.x = sx; longest->state.y = sy + 12.0f;
+                    spawnParticles(longest->state.x, longest->state.y, 0x66ffd9, 10);
+                    char sb[96]; std::snprintf(sb, sizeof(sb), "Shrine restored +%d HP & revived %s!", heal, longest->state.name.c_str());
+                    showToast(sb, 0x66ffd9);
+                    return;
                 }
             } else if (g_net.mode != Net::Mode::Solo) {
+                const RemotePlayerState* longest = nullptr;
+                std::string longestId;
                 for (const auto& kv : g_game.remotePlayers) {
-                    if (kv.second.snap.downed) {
-                        g_game.revivedAnyone = true;
-                        int halfHp = std::max(1, kv.second.snap.maxHp / 2);
-                        Net::Json ev = Net::Json::object();
-                        ev.set("peerId", actor.state.id); ev.set("gx", kv.second.snap.gx); ev.set("gy", kv.second.snap.gy);
-                        ev.set("kind", "revive"); ev.set("targetId", kv.first); ev.set("amount", halfHp); ev.set("itemId", "revive_totem");
-                        g_net.broadcastInteract(ev);
-                        if (g_game.currentRoom && kv.second.snap.gx == g_game.currentRoom->gx && kv.second.snap.gy == g_game.currentRoom->gy) {
-                            playRipOutRemote(kv.first, 0x66ffd9);
-                            spawnParticles(88.0f, 84.0f, 0x66ffd9, 10);
-                        }
-                        showToast("Shrine healed & revived " + kv.second.snap.name + "!", 0x66ffd9);
-                        return;
+                    if (kv.second.snap.downed && (!longest || kv.second.snap.downedTimerMs < longest->snap.downedTimerMs)) {
+                        longest = &kv.second;
+                        longestId = kv.first;
                     }
+                }
+                if (longest) {
+                    g_game.revivedAnyone = true;
+                    int halfHp = std::max(1, longest->snap.maxHp / 2);
+                    Net::Json ev = Net::Json::object();
+                    ev.set("peerId", actor.state.id); ev.set("gx", longest->snap.gx); ev.set("gy", longest->snap.gy);
+                    ev.set("kind", "revive"); ev.set("targetId", longestId); ev.set("amount", halfHp); ev.set("itemId", "revive_totem");
+                    g_net.broadcastInteract(ev);
+                    if (longest->snap.gx == r.gx && longest->snap.gy == r.gy) playRipOutRemote(longestId, 0x66ffd9);
+                    spawnParticles(88.0f, 84.0f, 0x66ffd9, 10);
+                    char sb[96]; std::snprintf(sb, sizeof(sb), "Shrine restored +%d HP & revived %s!", heal, longest->snap.name.c_str());
+                    showToast(sb, 0x66ffd9);
+                    return;
                 }
             }
             char tb[48]; std::snprintf(tb, sizeof(tb), "Shrine restored +%d HP!", heal);
@@ -602,7 +785,8 @@ void handleInteract(LocalPlayerActor& actor) {
         if (dist2(px, py, pilX, pilY) < 32.0f) {
             if (g_localCoopActive) {
                 LocalPlayerActor* target = nullptr;
-                for (auto& lp : g_game.localPlayers) if (lp.state.downed) { target = &lp; break; }
+                for (auto& lp : g_game.localPlayers)
+                    if (lp.state.downed && (!target || lp.state.downedTimerMs < target->state.downedTimerMs)) target = &lp;
                 if (!target) { showToast("No downed allies to revive!", 0xffe066); return; }
                 pil.used = true;
                 target->state.downed = false;
@@ -613,18 +797,20 @@ void handleInteract(LocalPlayerActor& actor) {
                 g_game.revivedAnyone = true;
                 g_audio.playSfx(SfxId::Heal);
                 spawnParticles(pilX, pilY, 0xffe066, 12);
+                spawnParticles(pilX, pilY, 0x94a3b8, 8);
                 showToast("Pillar revived " + target->state.name + "!", 0xffe066);
             } else if (g_net.mode == Net::Mode::Solo) {
                 if (actor.state.hp >= actor.state.maxHp) { showToast("Already at full HP!", 0xffe066); return; }
                 pil.used = true;
                 actor.state.hp = std::min(actor.state.maxHp, actor.state.hp + 4);
-                g_game.healedAtAll = true;
                 g_audio.playSfx(SfxId::Heal);
                 spawnParticles(pilX, pilY, 0x66ffd9, 10);
+                spawnParticles(pilX, pilY, 0x94a3b8, 8);
                 showToast("Pillar restored 2 Hearts!", 0x66ffd9);
             } else {
                 const RemotePlayerState* downed = nullptr;
-                for (const auto& kv : g_game.remotePlayers) if (kv.second.snap.downed) { downed = &kv.second; break; }
+                for (const auto& kv : g_game.remotePlayers)
+                    if (kv.second.snap.downed && (!downed || kv.second.snap.downedTimerMs < downed->snap.downedTimerMs)) downed = &kv.second;
                 if (!downed) { showToast("No downed allies to revive!", 0xffe066); return; }
                 pil.used = true;
                 Net::Json pev = Net::Json::object();
@@ -712,6 +898,8 @@ void handleInteract(LocalPlayerActor& actor) {
         for (const auto& sr : r.simonRunes) {
             float rx = sr.tx * 16.0f + 8.0f, ry = sr.ty * 16.0f + 8.0f;
             if (dist2(px, py, rx, ry) < 20.0f) {
+                g_game.simonTapRune = sr.idx;
+                g_game.simonTapMs = 220.0f;
                 if (r.simonProgress < static_cast<int>(r.simonSequence.size()) && r.simonSequence[r.simonProgress] == sr.idx) {
                     r.simonProgress++;
                     g_audio.playSfx(SfxId::Pickup);
@@ -725,7 +913,7 @@ void handleInteract(LocalPlayerActor& actor) {
                 } else {
                     r.simonProgress = 0;
                     g_audio.playSfx(SfxId::Hit);
-                    showToast("Wrong rune! Center to replay", 0xff5d8f);
+                    showToast(std::string("Wrong rune! Center [") + InputManager::actionText(actor.scheme, GameAction::Interact) + "] to replay", 0xff5d8f);
                 }
                 return;
             }
@@ -766,13 +954,33 @@ void setupNetworkingCallbacks() {
         addChatMessage(sender, text);
     };
     g_net.onLobbyUpdate = nullptr;
-    g_net.onGameStart = nullptr;
+    g_net.onGameStart = [](uint32_t seed, int levelIndex, const Net::Json* restore) {
+        if (!g_net.rejoining()) return;
+        // Back in the room after the app was suspended: continue the run, from the host's saved copy of us when it has one
+        GameStartParams gp;
+        gp.levelIndex = levelIndex;
+        gp.floorSeed = seed;
+        gp.resetRun = false;
+        gp.hasCarryPlayer = true;
+        gp.carryPlayer = g_game.curPlayer();
+        gp.carryPlayer.id = g_net.localPeerId;
+        gp.restoreReconnect = (restore != nullptr) || levelIndex == g_game.levelIndex;
+        if (restore) Net::restoreSnapshotFromJson(*restore, gp.carryPlayer);
+        gp.carryRunStartMs = g_game.runStartMs;
+        gp.carryRunElapsedMs = g_game.runElapsedMs;
+        gp.carryRoomsCleared = g_game.previousFloorsRoomsCleared;
+        g_scenes.goGame(gp);
+    };
+    g_net.onRejoin = [](bool failed) {
+        if (failed) showToast("Could not reconnect - leave and rejoin", 0xff5d8f);
+        else showToast("Reconnecting...", 0xffe066);
+    };
     g_net.onPlayAgain = nullptr;
 
-    g_net.onRemotePlayerState = [](const Net::Json& st, const std::string& peerId) {
-        if (!g_net.findPlayer(peerId) || peerId == g_net.localPeerId) return;
+    static auto applyRemoteSnapshot = [](const Net::Json& st, const std::string& peerId) {
         g_game.remoteStateJson[peerId] = st;
         auto& rp = g_game.remotePlayers[peerId];
+        bool fresh = rp.snap.id.empty();
         int prevHp = rp.snap.hp;
         bool wasDowned = rp.snap.downed;
 
@@ -812,43 +1020,53 @@ void setupNetworkingCallbacks() {
         rp.snap.flipX = st.get("flipX").asBool(false);
 
         rp.snap.statusEffects.clear();
-        for (const auto& se : st.get("statusEffects").items()) {
-            rp.snap.statusEffects.push_back({
-                Data::statusFromKey(se.get("id").asString("")),
-                static_cast<float>(se.get("remainingMs").asNumber(0.0)),
-                se.get("isPositive").asBool(true)
-            });
-        }
-        if (!wasDowned && rp.snap.hp < prevHp && rp.lastDirectMs > 0.0f) {
+        Net::parseStatusEffectsJson(st.get("statusEffects"), rp.snap);
+        Net::parseInventoryJson(st.get("inventory"), rp.snap);
+        if (!wasDowned && !fresh && rp.snap.hp < prevHp) {
             rp.hitFlashMs = 120.0f;
         }
-        if (rp.lastDirectMs < 0.0f) {
+        if (fresh) {
             rp.displayX = rp.snap.x;
             rp.displayY = rp.snap.y;
         }
-        rp.lastDirectMs = g_game.elapsedMs;
+    };
 
-        // Apply peer projectiles from pstate
-        if (st.has("projectiles") && g_game.currentRoom &&
-            rp.snap.gx == g_game.currentRoom->gx && rp.snap.gy == g_game.currentRoom->gy) {
-            std::set<std::string> seen;
+    static auto applyPeerProjectiles = [](const std::string& peerId, const Net::Json& st, const RemotePlayerState& rp) {
+        if (!g_game.currentRoom) return;
+        bool inRoom = rp.snap.gx == g_game.currentRoom->gx && rp.snap.gy == g_game.currentRoom->gy;
+        std::set<std::string> seen;
+        if (inRoom) {
             for (const auto& sp : st.get("projectiles").items()) {
                 std::string puid = sp.get("uid").asString("");
                 if (puid.empty()) continue;
                 seen.insert(puid);
+                float sx = static_cast<float>(sp.get("x").asNumber(88.0));
+                float sy = static_cast<float>(sp.get("y").asNumber(88.0));
+                float svx = static_cast<float>(sp.get("vx").asNumber(0.0));
+                float svy = static_cast<float>(sp.get("vy").asNumber(0.0));
                 ActiveProjectile* found = nullptr;
                 for (auto& pr : g_game.projectiles) {
-                    if (pr.alive && pr.netSynced && pr.uid == puid) { found = &pr; break; }
+                    if (pr.alive && pr.netSynced && pr.uid == puid && pr.ownerId == peerId) { found = &pr; break; }
+                }
+                if (!found) {
+                    float bestDist = 72.0f;
+                    for (auto& pr : g_game.projectiles) {
+                        if (!pr.alive || !pr.fromRemoteEvent || pr.netSynced || pr.ownerId != peerId) continue;
+                        if (pr.vx * svx + pr.vy * svy < 0.0f) continue;
+                        float d = dist2(pr.x, pr.y, sx, sy);
+                        if (d < bestDist) { bestDist = d; found = &pr; }
+                    }
+                    if (found) {
+                        found->uid = puid;
+                        found->netSynced = true;
+                    }
                 }
                 if (!found) {
                     ActiveProjectile pr;
                     pr.uid = puid;
                     pr.fromPlayer = true;
                     pr.ownerId = peerId;
-                    pr.x = static_cast<float>(sp.get("x").asNumber(88.0));
-                    pr.y = static_cast<float>(sp.get("y").asNumber(88.0));
-                    pr.vx = static_cast<float>(sp.get("vx").asNumber(0.0));
-                    pr.vy = static_cast<float>(sp.get("vy").asNumber(0.0));
+                    pr.x = sx; pr.y = sy; pr.vx = svx; pr.vy = svy;
                     pr.color = static_cast<uint32_t>(sp.get("color").asInt(0xffffff));
                     pr.damage = static_cast<float>(sp.get("damage").asNumber(1.0));
                     pr.burns = sp.get("burns").asBool(false);
@@ -857,26 +1075,35 @@ void setupNetworkingCallbacks() {
                     pr.spinSpeed = static_cast<float>(sp.get("spinSpeed").asNumber(0.0));
                     pr.rotateToVelocity = sp.get("rotateToVelocity").asBool(false);
                     pr.starBomb = sp.get("starBomb").asBool(false);
+                    if (pr.starBomb && pr.scale == 1.0f) pr.scale = 1.05f;
                     pr.netSynced = true;
                     pr.targetX = pr.x;
                     pr.targetY = pr.y;
-                    pr.lifeMs = 500.0f;
+                    pr.lifeMs = 2600.0f;
                     g_game.projectiles.push_back(pr);
                 } else {
-                    found->targetX = static_cast<float>(sp.get("x").asNumber(found->x));
-                    found->targetY = static_cast<float>(sp.get("y").asNumber(found->y));
-                    found->vx = static_cast<float>(sp.get("vx").asNumber(found->vx));
-                    found->vy = static_cast<float>(sp.get("vy").asNumber(found->vy));
+                    found->targetX = sx;
+                    found->targetY = sy;
+                    found->vx = svx;
+                    found->vy = svy;
                     found->lifeMs = std::max(found->lifeMs, 250.0f);
                 }
             }
-            for (auto& pr : g_game.projectiles) {
-                if (pr.alive && pr.netSynced && pr.ownerId == peerId && !seen.count(pr.uid)) {
-                    if (pr.starBomb) triggerStarBomb(pr.x, pr.y, true);
-                    pr.alive = false;
-                }
+        }
+        for (auto& pr : g_game.projectiles) {
+            if (pr.alive && pr.netSynced && pr.ownerId == peerId && !seen.count(pr.uid)) {
+                if (inRoom && pr.starBomb) triggerStarBomb(pr.x, pr.y, true);
+                pr.alive = false;
             }
         }
+    };
+
+    g_net.onRemotePlayerState = [](const Net::Json& st, const std::string& peerId) {
+        if (!g_net.findPlayer(peerId) || peerId == g_net.localPeerId) return;
+        applyRemoteSnapshot(st, peerId);
+        auto& rp = g_game.remotePlayers[peerId];
+        rp.lastDirectMs = g_game.elapsedMs;
+        if (st.has("projectiles")) applyPeerProjectiles(peerId, st, rp);
     };
 
     g_net.onPeerJoined = [](const std::string& peerId, const Net::LobbyPlayer& info) {
@@ -884,15 +1111,7 @@ void setupNetworkingCallbacks() {
         std::string key = info.uid.empty() ? info.name : info.uid;
         auto it = g_game.disconnectedPlayers.find(key);
         if (it != g_game.disconnectedPlayers.end() && it->second.first == g_game.levelIndex) {
-            Net::Json rp = Net::Json::object();
-            const auto& s = it->second.second;
-            rp.set("paletteId", s.paletteId);
-            rp.set("gx", s.gx); rp.set("gy", s.gy);
-            rp.set("x", s.x); rp.set("y", s.y);
-            rp.set("hp", s.hp); rp.set("maxHp", s.maxHp);
-            rp.set("shield", s.shield); rp.set("stamina", s.stamina);
-            rp.set("maxStamina", s.maxStamina); rp.set("shards", s.shards);
-            rp.set("downed", s.downed);
+            Net::Json rp = Net::snapshotToJson(it->second.second);
             g_game.disconnectedPlayers.erase(it);
             g_net.sendStartToPeer(peerId, g_game.floorSeed, g_game.levelIndex, &rp);
             showToast(info.name + " reconnected!", 0x66ffd9);
@@ -910,6 +1129,10 @@ void setupNetworkingCallbacks() {
             std::string key = (leaving && !leaving->uid.empty()) ? leaving->uid : name;
             g_game.disconnectedPlayers[key] = { g_game.levelIndex, it->second.snap };
             g_game.remotePlayers.erase(it);
+        }
+        g_game.remoteStateJson.erase(peerId);
+        for (auto& pr : g_game.projectiles) {
+            if (pr.alive && pr.netSynced && pr.fromPlayer && pr.ownerId == peerId) pr.alive = false;
         }
         showToast(name + " disconnected", 0xff5d8f);
     };
@@ -958,7 +1181,12 @@ void setupNetworkingCallbacks() {
                 if (isRipOut) playRipOutSelf(self, accent);
                 else g_audio.playSfx(SfxId::Heal);
                 if (!isRipOut) spawnParticles(self.state.x, self.state.y, 0x66ffd9, 12);
-                showToast("Revived!", 0x66ffd9);
+                if (g_game.currentRoom && (g_game.currentRoom->gx != self.state.gx || g_game.currentRoom->gy != self.state.gy)) {
+                    loadRoom(self.state.gx, self.state.gy, self.state.x, self.state.y);
+                }
+                spawnOrResetPlayerPet(self.state.x, self.state.y);
+                showToast(ev.has("amount") ? "Ripped from the earth! (Half HP)" : "Revived!", 0x66ffd9);
+                g_game.pstateTimerMs = 45.0f;
             }
             if (isRipOut) {
                 for (auto& kv : g_game.remotePlayers) {
@@ -974,6 +1202,9 @@ void setupNetworkingCallbacks() {
                 self.state.hp = std::min(self.state.maxHp, self.state.hp + amt);
                 g_audio.playSfx(SfxId::Heal);
                 spawnParticles(self.state.x, self.state.y, 0x66ffd9, 10);
+                char hb[40]; std::snprintf(hb, sizeof(hb), "+%d HP from ally!", amt);
+                showToast(hb, 0x66ffd9);
+                g_game.pstateTimerMs = 45.0f;
             }
         } else if (kind == "drop" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
             RoomData& tr = g_game.floor.rooms[gy][gx];
@@ -999,7 +1230,9 @@ void setupNetworkingCallbacks() {
             }
         } else if (kind == "pickup" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
             RoomData& tr = g_game.floor.rooms[gy][gx];
-            for (auto& l : tr.loot) if (l.uid == tid) l.collected = true;
+            bool known = false;
+            for (auto& l : tr.loot) if (l.uid == tid) { l.collected = true; known = true; }
+            if (!known) tr.loot.push_back({ tid, LootSpawnState::Kind::Shard, 0.0f, 0.0f, "", "", 0, 1, true });
             if (g_game.currentRoom == &tr) {
                 for (auto& l : g_game.loot) if (l.uid == tid) l.collected = true;
             }
@@ -1024,7 +1257,11 @@ void setupNetworkingCallbacks() {
         } else if (kind == "pillar_use" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
             int idx = static_cast<int>(ev.get("uses").asInt(-1));
             RoomData& tr = g_game.floor.rooms[gy][gx];
-            if (idx >= 0 && idx < static_cast<int>(tr.pillars.size())) tr.pillars[idx].used = true;
+            if (idx >= 0 && idx < static_cast<int>(tr.pillars.size())) {
+                tr.pillars[idx].used = true;
+                if (g_game.currentRoom && g_game.currentRoom->gx == gx && g_game.currentRoom->gy == gy)
+                    spawnParticles(tr.pillars[idx].tx * 16.0f + 16.0f, tr.pillars[idx].ty * 16.0f + 16.0f, 0x94a3b8, 10);
+            }
         } else if (kind == "anvil_use" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
             g_game.floor.rooms[gy][gx].anvilUsed = true;
         } else if (kind == "enemy_hit" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
@@ -1036,6 +1273,25 @@ void setupNetworkingCallbacks() {
                         damageEnemy(e, dmg, ev.has("x"), static_cast<float>(ev.get("x").asNumber(0.0)));
                         break;
                     }
+                }
+            } else if (g_net.mode == Net::Mode::Host &&
+                       !(g_game.currentRoom && gx == g_game.currentRoom->gx && gy == g_game.currentRoom->gy)) {
+                RoomData& tr = g_game.floor.rooms[gy][gx];
+                for (auto& re : tr.enemies) {
+                    if (re.uid != tid || !re.alive) continue;
+                    re.hp -= dmg;
+                    if (re.hp <= 0.0f) {
+                        re.hp = 0.0f;
+                        re.alive = false;
+                        const auto* ed = Data::findEnemy(re.defId);
+                        int bonus = (g_game.floor.modifier == LevelModifierId::GreedyShadows) ? 1 : 0;
+                        tr.loot.push_back({ makeUid("sh"), LootSpawnState::Kind::Shard, re.x, re.y, "", "",
+                                            0, (ed ? ed->shardDrop : 2) + bonus, false });
+                        bool allDead = true;
+                        for (const auto& oe : tr.enemies) if (oe.alive) { allDead = false; break; }
+                        if (allDead) { tr.cleared = true; tr.doorsLocked = false; }
+                    }
+                    break;
                 }
             }
         } else if (kind == "enemy_move" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
@@ -1086,6 +1342,49 @@ void setupNetworkingCallbacks() {
         }
     };
 
+    // The room authority's enemy shots (rsync, or wsync when it carries them); entries for another room or our own shots are ignored
+    static auto applySyncedEnemyProjectiles = [](int gx, int gy, const Net::Json& list) {
+        std::set<std::string> projIds;
+        for (const auto& sp : list.items()) {
+            if (sp.get("fromPlayer").asBool(false)) continue;
+            if (sp.get("gx").asInt(gx) != gx || sp.get("gy").asInt(gy) != gy) continue;
+            std::string uid = sp.get("uid").asString("");
+            if (sp.get("ownerId").asString("") == g_net.localPeerId) continue;
+            projIds.insert(uid);
+            ActiveProjectile* found = nullptr;
+            for (auto& pr : g_game.projectiles) if (pr.alive && pr.netSynced && !pr.fromPlayer && pr.uid == uid) { found = &pr; break; }
+            if (!found) {
+                ActiveProjectile pr;
+                pr.uid = uid; pr.fromPlayer = false; pr.netSynced = true;
+                pr.x = static_cast<float>(sp.get("x").asNumber(88.0));
+                pr.y = static_cast<float>(sp.get("y").asNumber(88.0));
+                pr.vx = static_cast<float>(sp.get("vx").asNumber(0.0));
+                pr.vy = static_cast<float>(sp.get("vy").asNumber(0.0));
+                pr.color = static_cast<uint32_t>(sp.get("color").asInt(0xffffff));
+                pr.damage = static_cast<float>(sp.get("damage").asNumber(1.0));
+                pr.burns = sp.get("burns").asBool(false);
+                pr.textureKey = sp.get("textureKey").asString("proj_orb");
+                pr.scale = static_cast<float>(sp.get("scale").asNumber(1.0));
+                pr.spinSpeed = static_cast<float>(sp.get("spinSpeed").asNumber(0.0));
+                pr.rotateToVelocity = sp.get("rotateToVelocity").asBool(false);
+                pr.ownerId = sp.get("ownerId").asString("enemy");
+                pr.lifeMs = 2600.0f;
+                pr.targetX = pr.x; pr.targetY = pr.y;
+                g_game.projectiles.push_back(pr);
+                g_audio.playSfx(SfxId::EnemyShoot);
+            } else {
+                found->targetX = static_cast<float>(sp.get("x").asNumber(found->x));
+                found->targetY = static_cast<float>(sp.get("y").asNumber(found->y));
+                found->vx = static_cast<float>(sp.get("vx").asNumber(found->vx));
+                found->vy = static_cast<float>(sp.get("vy").asNumber(found->vy));
+                found->lifeMs = std::max(found->lifeMs, 250.0f);
+            }
+        }
+        for (auto& pr : g_game.projectiles) {
+            if (pr.alive && pr.netSynced && !pr.fromPlayer && !projIds.count(pr.uid)) pr.alive = false;
+        }
+    };
+
     g_net.onWorldSync = [](const Net::Json& sync) {
         if (g_net.mode != Net::Mode::Client) return;
         int lvl = static_cast<int>(sync.get("levelIndex").asInt(g_game.levelIndex));
@@ -1096,7 +1395,9 @@ void setupNetworkingCallbacks() {
             gp.resetRun = false;
             gp.hasCarryPlayer = true;
             gp.carryPlayer = g_game.curPlayer();
+            gp.carrySkeletons = collectCarriedSkeletons();
             gp.carryRunStartMs = g_game.runStartMs;
+            gp.carryRunElapsedMs = g_game.runElapsedMs;
             gp.carryRoomsCleared = g_game.previousFloorsRoomsCleared;
             g_scenes.goGame(gp);
             return;
@@ -1108,7 +1409,7 @@ void setupNetworkingCallbacks() {
             if (pid.empty() || pid == g_net.localPeerId || !g_net.findPlayer(pid)) continue;
             auto it = g_game.remotePlayers.find(pid);
             if (it == g_game.remotePlayers.end() || g_game.elapsedMs - it->second.lastDirectMs > 300.0f) {
-                if (g_net.onRemotePlayerState) g_net.onRemotePlayerState(pj, pid);
+                applyRemoteSnapshot(pj, pid);
             }
         }
         for (auto it = g_game.remotePlayers.begin(); it != g_game.remotePlayers.end();) {
@@ -1159,15 +1460,45 @@ void setupNetworkingCallbacks() {
                     b.ty = static_cast<int>(pb.get("ty").asInt(b.ty));
                 }
             }
-            if (!selfAuth && g_game.currentRoom != &r) {
+            if (!selfAuth) {
+                bool hostRoom = (gx == hostGx && gy == hostGy);
+                std::set<std::string> syncedIds;
                 for (const auto& es : rs.get("enemies").items()) {
                     std::string uid = es.get("uid").asString("");
+                    syncedIds.insert(uid);
                     for (auto& re : r.enemies) {
                         if (re.uid != uid) continue;
                         re.x = static_cast<float>(es.get("x").asNumber(re.x));
                         re.y = static_cast<float>(es.get("y").asNumber(re.y));
                         re.hp = static_cast<float>(es.get("hp").asNumber(re.hp));
                         re.alive = es.get("alive").asBool(re.alive);
+                    }
+                }
+                if (hostRoom) {
+                    for (auto& re : r.enemies) {
+                        if (re.alive && !syncedIds.count(re.uid)) { re.alive = false; re.hp = 0.0f; }
+                    }
+                }
+                if (g_game.currentRoom == &r) {
+                    for (auto& ae : g_game.enemies) {
+                        if (!ae.alive) continue;
+                        const Net::Json* es = nullptr;
+                        for (const auto& cand : rs.get("enemies").items())
+                            if (cand.get("uid").asString("") == ae.uid) { es = &cand; break; }
+                        bool die = r.cleared || (ae.isBoss && r.bossDefeated) ||
+                                   (es ? (!es->get("alive").asBool(true) || es->get("hp").asNumber(1.0) <= 0.0) : hostRoom);
+                        if (die) {
+                            ae.alive = false;
+                            ae.hp = 0.0f;
+                            spawnParticles(ae.x, ae.y, 0xffe066, 6);
+                            for (auto& re : r.enemies) if (re.uid == ae.uid) { re.alive = false; re.hp = 0.0f; }
+                        } else if (es) {
+                            ae.hp = static_cast<float>(es->get("hp").asNumber(ae.hp));
+                            ae.targetX = static_cast<float>(es->get("x").asNumber(ae.x));
+                            ae.targetY = static_cast<float>(es->get("y").asNumber(ae.y));
+                            ae.targetVx = 0.0f;
+                            ae.targetVy = 0.0f;
+                        }
                     }
                 }
             }
@@ -1212,6 +1543,9 @@ void setupNetworkingCallbacks() {
             (void)hostGx; (void)hostGy;
         }
         applyAnvilDoorSync();
+
+        if (g_game.currentRoom && hostGx == g_game.currentRoom->gx && hostGy == g_game.currentRoom->gy && sync.has("projectiles"))
+            applySyncedEnemyProjectiles(g_game.currentRoom->gx, g_game.currentRoom->gy, sync.get("projectiles"));
     };
 
     g_net.onRoomSync = [](const Net::Json& sync, const std::string&) {
@@ -1228,6 +1562,22 @@ void setupNetworkingCallbacks() {
         r.doorsLocked = sync.get("doorsLocked").asBool(r.doorsLocked);
         if (sync.has("bossDefeated")) r.bossDefeated = sync.get("bossDefeated").asBool(r.bossDefeated);
         applyAnvilDoorSync();
+
+        std::set<std::string> syncedIds;
+        for (const auto& es : sync.get("enemies").items()) {
+            std::string uid = es.get("uid").asString("");
+            syncedIds.insert(uid);
+            for (auto& re : r.enemies) {
+                if (re.uid != uid) continue;
+                re.x = static_cast<float>(es.get("x").asNumber(re.x));
+                re.y = static_cast<float>(es.get("y").asNumber(re.y));
+                re.hp = static_cast<float>(es.get("hp").asNumber(re.hp));
+                re.alive = es.get("alive").asBool(re.alive);
+            }
+        }
+        for (auto& re : r.enemies) {
+            if (re.alive && !syncedIds.count(re.uid)) { re.alive = false; re.hp = 0.0f; }
+        }
 
         if (inRoom) {
             std::set<std::string> aliveIds;
@@ -1283,52 +1633,42 @@ void setupNetworkingCallbacks() {
                 }
             }
 
-            // Enemy projectiles
-            std::set<std::string> projIds;
-            for (const auto& sp : sync.get("projectiles").items()) {
-                if (sp.get("fromPlayer").asBool(false)) continue;
-                std::string uid = sp.get("uid").asString("");
-                projIds.insert(uid);
-                ActiveProjectile* found = nullptr;
-                for (auto& pr : g_game.projectiles) if (pr.alive && pr.netSynced && !pr.fromPlayer && pr.uid == uid) { found = &pr; break; }
-                if (!found) {
-                    ActiveProjectile pr;
-                    pr.uid = uid; pr.fromPlayer = false; pr.netSynced = true;
-                    pr.x = static_cast<float>(sp.get("x").asNumber(88.0));
-                    pr.y = static_cast<float>(sp.get("y").asNumber(88.0));
-                    pr.vx = static_cast<float>(sp.get("vx").asNumber(0.0));
-                    pr.vy = static_cast<float>(sp.get("vy").asNumber(0.0));
-                    pr.color = static_cast<uint32_t>(sp.get("color").asInt(0xffffff));
-                    pr.damage = static_cast<float>(sp.get("damage").asNumber(1.0));
-                    pr.burns = sp.get("burns").asBool(false);
-                    pr.textureKey = sp.get("textureKey").asString("proj_orb");
-                    pr.scale = static_cast<float>(sp.get("scale").asNumber(1.0));
-                    pr.targetX = pr.x; pr.targetY = pr.y;
-                    g_game.projectiles.push_back(pr);
-                    g_audio.playSfx(SfxId::EnemyShoot);
-                } else {
-                    found->targetX = static_cast<float>(sp.get("x").asNumber(found->x));
-                    found->targetY = static_cast<float>(sp.get("y").asNumber(found->y));
-                    found->vx = static_cast<float>(sp.get("vx").asNumber(found->vx));
-                    found->vy = static_cast<float>(sp.get("vy").asNumber(found->vy));
-                    found->lifeMs = 400.0f;
-                }
-            }
-            for (auto& pr : g_game.projectiles) {
-                if (pr.alive && pr.netSynced && !pr.fromPlayer && !projIds.count(pr.uid)) pr.alive = false;
-            }
+            applySyncedEnemyProjectiles(gx, gy, sync.get("projectiles"));
 
             if (sync.has("fx")) applyNetBossFx(sync.get("fx"));
             if (prevLocked && !r.doorsLocked) g_audio.playSfx(SfxId::Unlock);
             if (r.type == RoomType::Boss && r.bossDefeated) {
                 g_audio.stopBossLaughLoop();
                 g_audio.setMusicTrack(normalMusicTrack());
+            } else if (r.type == RoomType::Boss && !r.bossDefeated && g_game.levelIndex == 6 && aliveIds.count("boss")) {
+                bool bossAlive = false;
+                for (const auto& es : sync.get("enemies").items())
+                    if (es.get("uid").asString("") == "boss" && es.get("alive").asBool(true)) bossAlive = true;
+                if (bossAlive) {
+                    g_audio.setMusicTrack(MusicTrack::NyarBoss);
+                    g_audio.startBossLaughLoop();
+                }
             }
         }
     };
 }
 
 } // namespace
+
+// Using the held Wandering Eye (attack or secondary button) breaks an adjacent cracked wall.
+bool useWanderingEyeWallBreak(LocalPlayerActor& actor, int slotIdx) {
+    const auto& item = actor.state.inventory[slotIdx];
+    if (!item.valid || item.id != "wandering_eye") return false;
+    if (!tryOpenAdjacentSecretWall(actor.state.x, actor.state.y)) {
+        showToast("Stand near a cracked secret wall!", 0xffe066);
+        return false;
+    }
+    if (Inventory::consumeUse(actor.state.inventory, slotIdx, 1)) {
+        g_audio.playSfx(SfxId::BreakItem);
+        showToast("Wandering Eye shattered!", 0xffe066);
+    }
+    return true;
+}
 
 // The reinforced door of the floor's anvil room opens for good once the floor boss is defeated.
 // Returns true if a door was opened by this call.
@@ -1420,18 +1760,21 @@ void spawnParticles(float x, float y, uint32_t color, int count) {
 void spawnFireParticles(float x, float y, int count) {
     static const uint32_t cols[4] = { 0xff4500, 0xff6b35, 0xff9f1c, 0xffe066 };
     int n = g_save.settings().particlesReduced ? std::max(1, count / 2) : count;
+    auto frand = [](float lo, float hi) { return lo + (hi - lo) * (static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX)); };
     for (int i = 0; i < n; ++i) {
         TransientFx fx;
         fx.kind = TransientFx::Kind::Particle;
-        fx.x = x + static_cast<float>((std::rand() % 11) - 5);
-        fx.y = y + static_cast<float>((std::rand() % 9) - 4);
-        fx.vx = static_cast<float>((std::rand() % 9) - 4) / 0.3f;
-        fx.vy = -static_cast<float>(10 + (std::rand() % 8)) / 0.3f;
+        fx.x = x + frand(-5.0f, 5.0f);
+        fx.y = y + frand(-4.0f, 4.0f);
+        // Eased drift: x1/y1 hold the total offset, a0 the start alpha (Quad.Out in the renderer)
+        fx.x1 = frand(-4.0f, 4.0f);
+        fx.y1 = -frand(10.0f, 18.0f);
+        fx.a0 = 0.95f;
         fx.s1 = 0.35f;
         fx.color = cols[std::rand() % 4];
         fx.texKey = (i % 2 == 0) ? "particle_spark" : "particle_star";
-        fx.lifeMs = 300.0f;
-        fx.maxLifeMs = 300.0f;
+        fx.lifeMs = static_cast<float>(240 + (std::rand() % 121));
+        fx.maxLifeMs = fx.lifeMs;
         g_game.fxList.push_back(fx);
     }
 }
@@ -1471,6 +1814,21 @@ bool isPointSolid(float x, float y, bool includeDoors) {
         }
     }
     return false;
+}
+
+// isPointSolid minus crates: these weapon rays pass through crates and only stop at walls, pillars, blocks and room bounds
+bool isWallSolid(float x, float y) {
+    if (!isPointSolid(x, y, false)) return false;
+    bool nearCrate = false;
+    for (const auto& c : g_game.crates)
+        if (c.alive && std::fabs(x - c.x) < 8.0f && std::fabs(y - c.y) < 8.0f) { nearCrate = true; break; }
+    if (!nearCrate) return true;
+    std::vector<size_t> hidden;
+    for (size_t i = 0; i < g_game.crates.size(); ++i)
+        if (g_game.crates[i].alive) { g_game.crates[i].alive = false; hidden.push_back(i); }
+    const bool solid = isPointSolid(x, y, false);
+    for (size_t i : hidden) g_game.crates[i].alive = true;
+    return solid;
 }
 
 void resolveCircleWalls(float& x, float& y, float r, bool includeDoors) {
@@ -1568,11 +1926,9 @@ void smashCrate(ActiveCrate& c) {
     bool hasCrown = (Inventory::hasArtifact(g_game.curPlayer().inventory, "moth_crown") != -1);
     int roll = std::rand() % 100;
     if (hasCrown && roll < 25) {
-        char uid[32]; std::snprintf(uid, sizeof(uid), "cr_ht_%d", g_game.projSeq++);
-        spawnRoomLoot(uid, LootSpawnState::Kind::Heart, c.x, c.y);
+        spawnRoomLoot(makeUid("cr_ht"), LootSpawnState::Kind::Heart, c.x, c.y);
     } else if (roll < 40) {
-        char uid[32]; std::snprintf(uid, sizeof(uid), "cr_%d", g_game.projSeq++);
-        spawnRoomLoot(uid, LootSpawnState::Kind::Shard, c.x, c.y, "", 1);
+        spawnRoomLoot(makeUid("cr"), LootSpawnState::Kind::Shard, c.x, c.y, "", 1);
     }
 }
 
@@ -1596,17 +1952,12 @@ void solvePuzzle(const std::string& msg) {
         SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) ^ static_cast<uint32_t>(std::rand()));
         if (r.type == RoomType::Secret) {
             std::string chestItem = Inventory::rollSecretChestItemId(rng);
-            char u1[32], u2[32], u3[32];
-            std::snprintf(u1, sizeof(u1), "sec_ch_%d", g_game.projSeq++);
-            std::snprintf(u2, sizeof(u2), "sec_s1_%d", g_game.projSeq++);
-            std::snprintf(u3, sizeof(u3), "sec_s2_%d", g_game.projSeq++);
-            spawnRoomLoot(u1, LootSpawnState::Kind::Chest, 88.0f, 88.0f, chestItem);
-            spawnRoomLoot(u2, LootSpawnState::Kind::Shard, 64.0f, 88.0f, "", 5);
-            spawnRoomLoot(u3, LootSpawnState::Kind::Shard, 112.0f, 88.0f, "", 5);
+            spawnRoomLoot(makeUid("sec_ch"), LootSpawnState::Kind::Chest, 88.0f, 88.0f, chestItem);
+            spawnRoomLoot(makeUid("sec_s1"), LootSpawnState::Kind::Shard, 64.0f, 88.0f, "", 5);
+            spawnRoomLoot(makeUid("sec_s2"), LootSpawnState::Kind::Shard, 112.0f, 88.0f, "", 5);
         } else {
             std::string itemId = (g_game.isTutorial && r.tutorialStep == 6) ? "star_bomb" : Inventory::rollRandomItemId(rng);
-            char u1[32]; std::snprintf(u1, sizeof(u1), "puz_%d", g_game.projSeq++);
-            spawnRoomLoot(u1, LootSpawnState::Kind::Item, 88.0f, 88.0f, itemId);
+            spawnRoomLoot(makeUid("puz"), LootSpawnState::Kind::Item, 88.0f, 88.0f, itemId);
         }
     }
 }
@@ -1753,7 +2104,9 @@ void tryAdvanceLevel(bool forceSkip) {
     gp.hasCarryPlayer = true;
     gp.carryPlayer = g_game.localPlayers[0].state;
     for (const auto& lp : g_game.localPlayers) gp.carryLocalPlayers.push_back(lp.state);
+    gp.carrySkeletons = collectCarriedSkeletons();
     gp.carryRunStartMs = g_game.runStartMs;
+    gp.carryRunElapsedMs = g_game.runElapsedMs;
     gp.boughtAnything = g_game.boughtAnything;
     gp.revivedAnyone = g_game.revivedAnyone;
     gp.hurtAnyEnemy = g_game.hurtAnyEnemy;
@@ -1848,10 +2201,7 @@ void loadRoom(int gx, int gy, float spawnX, float spawnY, bool isSpectating) {
         sk.x = std::max(24.0f, std::min(static_cast<float>(g_game.roomWidthPx - 24), spawnX + off[0]));
         sk.y = std::max(24.0f, std::min(static_cast<float>(g_game.roomHeightPx - 24), spawnY + off[1]));
     }
-    if (g_game.playerPet.active) {
-        g_game.playerPet.x = spawnX - 12.0f;
-        g_game.playerPet.y = spawnY + 4.0f;
-    }
+    if (g_game.playerPet.active) placePet(g_game.playerPet, spawnX, spawnY);
 
     g_game.doorCooldownMs = 350.0f;
     g_game.blockPushCooldownMs = 0.0f;
@@ -2093,6 +2443,8 @@ void enterGame(const GameStartParams& params) {
     g_game.tutorialReturnToMenu = params.tutorialReturnToMenu;
     g_game.previousFloorsRoomsCleared = params.resetRun ? 0 : params.carryRoomsCleared;
     g_game.runStartMs = params.carryRunStartMs ? params.carryRunStartMs : 1;
+    g_game.runBaseMs = params.resetRun ? 0 : params.carryRunElapsedMs;
+    g_game.runElapsedMs = g_game.runBaseMs;
     g_game.boughtAnything = params.boughtAnything;
     g_game.revivedAnyone = params.revivedAnyone;
     g_game.hurtAnyEnemy = params.hurtAnyEnemy;
@@ -2152,7 +2504,7 @@ void enterGame(const GameStartParams& params) {
                     act.state.x = spawnX; act.state.y = spawnY;
                 }
             } else {
-                char idb[24]; std::snprintf(idb, sizeof(idb), "local_%zu", i);
+                char idb[24]; std::snprintf(idb, sizeof(idb), "local_%d", static_cast<int>(i));
                 act.state.id = idb;
                 act.state.name = cfg.name;
                 act.state.paletteId = cfg.paletteId;
@@ -2190,6 +2542,23 @@ void enterGame(const GameStartParams& params) {
     setupNetworkingCallbacks();
     loadRoom(spawnGx, spawnGy, spawnX, spawnY);
 
+    if (!params.resetRun) {
+        static const float skOff[4][2] = { {-12,-8},{12,-8},{-12,8},{12,8} };
+        for (const auto& cs : params.carrySkeletons) {
+            ActiveSkeleton sk;
+            sk.uid = cs.uid;
+            sk.staffInstanceId = cs.staffInstanceId;
+            sk.ownerId = cs.ownerId;
+            sk.hp = cs.hp;
+            sk.maxHp = cs.maxHp;
+            sk.formationIndex = cs.formationIndex;
+            const auto& off = skOff[cs.formationIndex % 4];
+            sk.x = std::max(24.0f, std::min(std::max(24.0f, static_cast<float>(g_game.roomWidthPx) - 24.0f), spawnX + off[0]));
+            sk.y = std::max(24.0f, std::min(std::max(24.0f, static_cast<float>(g_game.roomHeightPx) - 24.0f), spawnY + off[1]));
+            g_game.skeletons.push_back(sk);
+        }
+    }
+
     if (g_game.isTutorial) {
         showToast("Tutorial: Learn the ropes of Glimmerdeep!", 0x66ffd9);
     } else {
@@ -2197,6 +2566,73 @@ void enterGame(const GameStartParams& params) {
         char tb[64];
         std::snprintf(tb, sizeof(tb), "Floor %d: %s", biome.level, biome.name);
         showToast(params.restoreReconnect ? "Reconnected to run!" : tb, params.restoreReconnect ? 0x66ffd9u : 0xf49ac1u);
+    }
+}
+
+static std::string promptForActor(const LocalPlayerActor& actor) {
+    const RoomData& r = *g_game.currentRoom;
+    const float px = actor.state.x, py = actor.state.y;
+    const bool puzzleRoom = (r.type == RoomType::Puzzle || r.type == RoomType::Secret) && !r.puzzleSolved;
+    if (r.type == RoomType::Merchant && !r.shopStock.empty()) {
+        float mx = r.isTutorialRoom ? 64.0f : 88.0f;
+        if (dist2(px, py, mx, 76.0f) < 34.0f) return "Talk to Mimi";
+    }
+    if (r.type == RoomType::Healing || (r.isTutorialRoom && r.tutorialStep == 2)) {
+        bool tut = r.isTutorialRoom && r.tutorialStep == 2;
+        if (dist2(px, py, tut ? 116.0f : 88.0f, tut ? 108.0f : 84.0f) < 32.0f) {
+            if (!hasActorUsedHealing(r, actor.state.id)) return "Drink from Healing Shrine";
+            if (g_localCoopActive) return "[PROHIBITED] Fountain already used";
+        }
+    }
+    if (r.type == RoomType::Anvil && !r.anvilUsed && dist2(px, py, 88.0f, 84.0f) < 32.0f) return "Repair held item at Anvil";
+    if (r.type == RoomType::Event && dist2(px, py, 88.0f, 84.0f) < 32.0f) {
+        if (!hasActorUsedEvent(r, actor.state.id)) return "Inspect Altar";
+        if (g_localCoopActive) return "[PROHIBITED] Altar already used";
+    }
+    if (r.type == RoomType::Boss && r.bossDefeated &&
+        dist2(px, py, g_game.roomWidthPx * 0.5f, g_game.roomHeightPx * 0.5f) < 32.0f) return "Enter Portal";
+    for (const auto& pil : r.pillars) {
+        if (!pil.used && dist2(px, py, pil.tx * 16.0f + 16.0f, pil.ty * 16.0f + 16.0f) < 32.0f) {
+            return (g_net.mode == Net::Mode::Solo && !g_localCoopActive) ? "Pillar Blessing (+2 Hearts)" : "Pillar Revive";
+        }
+    }
+    if (puzzleRoom && r.hasBlockPuzzle && dist2(px, py, r.blockResetTx * 16.0f + 8.0f, r.blockResetTy * 16.0f + 8.0f) < 26.0f)
+        return "Reset Blocks";
+    if (puzzleRoom && r.hasBeam) {
+        for (const auto& m : r.puzzleMirrors)
+            if (dist2(px, py, m.tx * 16.0f + 8.0f, m.ty * 16.0f + 8.0f) < 24.0f) return "Rotate Mirror";
+    }
+    if (puzzleRoom) {
+        for (const auto& l : r.puzzleLights)
+            if (dist2(px, py, l.tx * 16.0f + 8.0f, l.ty * 16.0f + 8.0f) < 16.0f) return "Toggle Rune";
+    }
+    if (puzzleRoom && !r.simonRunes.empty()) {
+        if (dist2(px, py, 88.0f, 88.0f) < 20.0f) return "Play Sequence";
+        for (const auto& sr : r.simonRunes)
+            if (dist2(px, py, sr.tx * 16.0f + 8.0f, sr.ty * 16.0f + 8.0f) < 20.0f) return "Activate Rune";
+    }
+    if (Inventory::hasArtifact(actor.state.inventory, "wandering_eye") != -1 && isNearClosedSecretWall(px, py))
+        return "Open Secret Wall (Eye)";
+    for (const auto& l : g_game.loot) {
+        if (l.collected || (l.kind != LootSpawnState::Kind::Chest && l.kind != LootSpawnState::Kind::Item)) continue;
+        if (dist2(px, py, l.x, l.y) >= 26.0f) continue;
+        if (l.kind == LootSpawnState::Kind::Chest) return "Open Chest";
+        std::string nm = l.itemId;
+        std::replace(nm.begin(), nm.end(), '_', ' ');
+        return "Pick up " + nm;
+    }
+    return "";
+}
+
+// An unlocked doorway only transfers once the player has walked past the middle of the one-tile gap (the arrow),
+// i.e. into the half of the gap that faces away from the room.
+static bool insideDoorTrigger(const DoorZone& d, float px, float py) {
+    if (std::fabs(px - d.x) > d.w * 0.5f || std::fabs(py - d.y) > d.h * 0.5f) return false;
+    switch (d.dir) {
+        case Direction::North: return py <= d.y;
+        case Direction::South: return py >= d.y;
+        case Direction::West:  return px <= d.x;
+        default:               return px >= d.x;
     }
 }
 
@@ -2223,6 +2659,7 @@ void updateGame(float dt) {
     if (g_game.paused || g_game.transitioningLevel || g_game.chatVkb.isVisible()) return;
 
     g_game.elapsedMs += dt;
+    g_game.runElapsedMs = g_game.runBaseMs + static_cast<uint64_t>(g_game.elapsedMs);
     g_game.doorCooldownMs = std::max(0.0f, g_game.doorCooldownMs - dt);
     g_game.roomEntryGraceMs = std::max(0.0f, g_game.roomEntryGraceMs - dt);
     g_game.plateCooldownMs = std::max(0.0f, g_game.plateCooldownMs - dt);
@@ -2230,21 +2667,28 @@ void updateGame(float dt) {
     g_game.giantStompCooldownMs = std::max(0.0f, g_game.giantStompCooldownMs - dt);
 
     // Simon sequence playback
+    if (g_game.simonTapMs > 0.0f) {
+        g_game.simonTapMs -= dt;
+        if (g_game.simonTapMs <= 0.0f) g_game.simonTapRune = -1;
+    }
     if (g_game.simonPlaying && g_game.currentRoom) {
+        const auto& seq = g_game.currentRoom->simonSequence;
+        float prevMs = g_game.simonPlayMs;
         g_game.simonPlayMs += dt;
-        int step = static_cast<int>(g_game.simonPlayMs / 460.0f);
-        if (step >= static_cast<int>(g_game.currentRoom->simonSequence.size())) {
+        g_game.simonFlashRune = -1;
+        for (int i = 0; i < static_cast<int>(seq.size()); ++i) {
+            float start = i * 460.0f + 120.0f;
+            if (g_game.simonPlayMs >= start && g_game.simonPlayMs < start + 260.0f) g_game.simonFlashRune = seq[i];
+            if (prevMs < start && g_game.simonPlayMs >= start) {
+                g_audio.playSfx(SfxId::Pickup);
+                for (const auto& sr : g_game.currentRoom->simonRunes) {
+                    if (sr.idx == seq[i]) spawnParticles(sr.tx * 16.0f + 8.0f, sr.ty * 16.0f + 8.0f, sr.color, 6);
+                }
+            }
+        }
+        if (seq.empty() || g_game.simonPlayMs >= (seq.size() - 1) * 460.0f + 120.0f + 300.0f) {
             g_game.simonPlaying = false;
             g_game.simonFlashRune = -1;
-        } else {
-            float inStep = std::fmod(g_game.simonPlayMs, 460.0f);
-            int targetRune = g_game.currentRoom->simonSequence[step];
-            if (inStep < 260.0f) {
-                if (g_game.simonFlashRune != targetRune) g_audio.playSfx(SfxId::Pickup);
-                g_game.simonFlashRune = targetRune;
-            } else {
-                g_game.simonFlashRune = -1;
-            }
         }
     }
 
@@ -2300,10 +2744,19 @@ void updateGame(float dt) {
         }
 
         actor.statusTickMs += dt;
+        if (StatusEffects::has(actor.state.statusEffects, StatusEffectId::Burning)) {
+            actor.burnFxMs += dt;
+            if (actor.burnFxMs >= 85.0f) {
+                actor.burnFxMs = 0.0f;
+                spawnFireParticles(actor.state.x, actor.state.y, 2);
+            }
+        } else {
+            actor.burnFxMs = 0.0f;
+        }
         if (actor.statusTickMs >= 1000.0f) {
             actor.statusTickMs = 0.0f;
             if (StatusEffects::has(actor.state.statusEffects, StatusEffectId::Burning)) {
-                spawnFireParticles(actor.state.x, actor.state.y, 3);
+                spawnParticles(actor.state.x, actor.state.y, 0xff6b35, 3);
                 damagePlayer(actor, 1, true);
             }
             if (StatusEffects::has(actor.state.statusEffects, StatusEffectId::Poisoned)) {
@@ -2421,10 +2874,15 @@ void updateGame(float dt) {
                 Inventory::consumeUse(actor.state.inventory, cometIdx, 1);
                 actor.cometTrailActiveMs = 240.0f;
                 actor.cometTrailAccumMs = 20.0f;
+                broadcastItemFx(actor, "tiny_comet", actor.state.x, actor.state.y);
             }
         }
 
-        if (actor.dodgeMs > 0.0f) {
+        const bool moveBlocked = actor.respawnAnimMs > 0.0f || g_game.chatVkb.isVisible() || g_game.mapOpen || g_game.shopOpen;
+        if (moveBlocked) {
+            actor.state.vx = actor.state.vy = 0.0f;
+            actor.state.dodging = false;
+        } else if (actor.dodgeMs > 0.0f) {
             actor.dodgeMs -= dt;
             actor.state.dodging = true;
             actor.state.vx = actor.dodgeVx;
@@ -2455,7 +2913,7 @@ void updateGame(float dt) {
             bool moving = (std::fabs(inp.moveX) > 0.05f || std::fabs(inp.moveY) > 0.05f);
             actor.state.animState = moving ? "walk" : "idle";
             if (StatusEffects::has(actor.state.statusEffects, StatusEffectId::Giant) && moving && actor.giantStepShakeCdMs <= 0.0f) {
-                triggerCameraShake(65.0f, 0.8f);
+                triggerCameraShake(65.0f, phaserShake(0.0022f));
                 actor.giantStepShakeCdMs = 240.0f;
             }
         }
@@ -2500,14 +2958,32 @@ void updateGame(float dt) {
         }
 
         // Giant stomps enemies on contact
-        if (StatusEffects::has(actor.state.statusEffects, StatusEffectId::Giant) && g_game.giantStompCooldownMs <= 0.0f) {
-            for (auto& e : g_game.enemies) {
-                if (e.alive && dist2(actor.state.x, actor.state.y, e.x, e.y) < 20.0f) {
-                    g_game.giantStompCooldownMs = 280.0f;
-                    g_audio.playSfx(SfxId::Stomp);
-                    damageEnemy(e, 4.0f);
-                    break;
+        if (StatusEffects::has(actor.state.statusEffects, StatusEffectId::Giant)) {
+            if (g_game.giantStompCooldownMs <= 0.0f) {
+                for (auto& e : g_game.enemies) {
+                    if (!e.alive) continue;
+                    if (dist2(actor.state.x, actor.state.y, e.x, e.y) < (e.isBoss ? 24.0f : 18.0f)) {
+                        float stompAngle = std::atan2(e.y - actor.state.y, e.x - actor.state.x);
+                        g_audio.playSfx(SfxId::Stomp);
+                        damageEnemy(e, e.isBoss ? 2.0f : 4.0f, true, stompAngle);
+                        spawnParticles(e.x, e.y, 0xff9f1c, 8);
+                        triggerCameraShake(90.0f, phaserShake(0.008f));
+                        g_game.giantStompCooldownMs = 380.0f;
+                        break;
+                    }
                 }
+            }
+            bool smashedAny = false;
+            for (auto& c : g_game.crates) {
+                if (!c.alive || dist2(actor.state.x, actor.state.y, c.x, c.y) >= 20.0f) continue;
+                float cx = c.x, cy = c.y;
+                smashCrate(c);
+                spawnParticles(cx, cy, 0xff9f1c, 6);
+                smashedAny = true;
+            }
+            if (smashedAny) {
+                g_audio.playSfx(SfxId::Stomp);
+                triggerCameraShake(70.0f, phaserShake(0.005f));
             }
         }
 
@@ -2519,34 +2995,7 @@ void updateGame(float dt) {
         if (actor.flameActive) anyFlame = true;
 
         // Context prompt
-        actor.promptText.clear();
-        for (const auto& l : g_game.loot) {
-            if (!l.collected && (l.kind == LootSpawnState::Kind::Chest || l.kind == LootSpawnState::Kind::Item) &&
-                dist2(actor.state.x, actor.state.y, l.x, l.y) < 26.0f) {
-                actor.promptText = (l.kind == LootSpawnState::Kind::Chest) ? "OPEN CHEST" : "PICK UP";
-                break;
-            }
-        }
-        if (actor.promptText.empty() && g_game.currentRoom->type == RoomType::Merchant) {
-            float mx = g_game.currentRoom->isTutorialRoom ? 64.0f : 88.0f;
-            if (dist2(actor.state.x, actor.state.y, mx, 76.0f) < 34.0f) actor.promptText = "SHOP";
-        }
-        if (actor.promptText.empty() && g_game.currentRoom->type == RoomType::Healing && !hasActorUsedHealing(*g_game.currentRoom, actor.state.id)) {
-            if (dist2(actor.state.x, actor.state.y, 88.0f, 84.0f) < 32.0f) actor.promptText = "HEAL SHRINE";
-        }
-        if (actor.promptText.empty() && g_game.currentRoom->type == RoomType::Event && !hasActorUsedEvent(*g_game.currentRoom, actor.state.id)) {
-            if (dist2(actor.state.x, actor.state.y, 88.0f, 84.0f) < 32.0f) actor.promptText = "INTERACT";
-        }
-        if (actor.promptText.empty() && g_game.currentRoom->type == RoomType::Anvil && !g_game.currentRoom->anvilUsed) {
-            if (dist2(actor.state.x, actor.state.y, 88.0f, 84.0f) < 32.0f) {
-                actor.promptText = "REPAIR ITEM";
-            }
-        }
-        if (actor.promptText.empty() && g_game.currentRoom->type == RoomType::Boss && g_game.currentRoom->bossDefeated) {
-            if (dist2(actor.state.x, actor.state.y, g_game.roomWidthPx * 0.5f, g_game.roomHeightPx * 0.5f) < 32.0f) {
-                actor.promptText = "NEXT FLOOR";
-            }
-        }
+        actor.promptText = promptForActor(actor);
     }
 
     g_audio.setLaserActive(anyLaser);
@@ -2565,9 +3014,24 @@ void updateGame(float dt) {
             g_game.camZoom = 0.84f;
             float ax = 0.0f, ay = 0.0f; int cnt = 0;
             for (const auto& lp : g_game.localPlayers) if (!lp.state.downed) { ax += lp.state.x; ay += lp.state.y; cnt++; }
-            if (cnt == 0) { ax = g_game.localPlayers[0].state.x; ay = g_game.localPlayers[0].state.y; cnt = 1; }
-            g_game.camX = (wTiles > 11) ? (ax / cnt) : g_game.roomWidthPx * 0.5f;
-            g_game.camY = (hTiles > 11) ? (ay / cnt) : g_game.roomHeightPx * 0.5f;
+            if (cnt == 0) { for (const auto& lp : g_game.localPlayers) { ax += lp.state.x; ay += lp.state.y; cnt++; } }
+            ax /= cnt; ay /= cnt;
+            float halfViewW = static_cast<float>(g_gfx.viewWidth()) / g_game.camZoom * 0.5f;
+            float halfViewH = static_cast<float>(g_gfx.viewHeight()) / g_game.camZoom * 0.5f;
+            float rw = static_cast<float>(g_game.roomWidthPx), rh = static_cast<float>(g_game.roomHeightPx);
+            float minCamX = std::min(rw * 0.5f, halfViewW - 12.0f), maxCamX = std::max(rw * 0.5f, rw - halfViewW + 12.0f);
+            float minCamY = std::min(rh * 0.5f, halfViewH - 12.0f), maxCamY = std::max(rh * 0.5f, rh - halfViewH + 12.0f);
+            g_game.camX = (wTiles > 11) ? std::max(minCamX, std::min(maxCamX, ax)) : rw * 0.5f;
+            g_game.camY = (hTiles > 11) ? std::max(minCamY, std::min(maxCamY, ay)) : rh * 0.5f;
+            float clampMinX = std::max(16.0f, g_game.camX - halfViewW + 14.0f);
+            float clampMaxX = std::min(rw - 16.0f, g_game.camX + halfViewW - 14.0f);
+            float clampMinY = std::max(16.0f, g_game.camY - halfViewH + 14.0f);
+            float clampMaxY = std::min(rh - 16.0f, g_game.camY + halfViewH - 14.0f);
+            for (auto& lp : g_game.localPlayers) {
+                if (lp.state.downed && (lp.state.gx != g_game.currentRoom->gx || lp.state.gy != g_game.currentRoom->gy)) continue;
+                if (wTiles > 11) lp.state.x = (lp.state.x < clampMinX) ? clampMinX : (lp.state.x > clampMaxX ? clampMaxX : lp.state.x);
+                if (hTiles > 11) lp.state.y = (lp.state.y < clampMinY) ? clampMinY : (lp.state.y > clampMaxY ? clampMaxY : lp.state.y);
+            }
         } else {
             g_game.camZoom = g_gfx.isWidescreen() ? 0.96f : 0.84f;
             g_game.camX = 88.0f;
@@ -2580,6 +3044,15 @@ void updateGame(float dt) {
             float targetY = g_game.curPlayer().y;
             g_game.camX += (targetX - g_game.camX) * 0.16f;
             g_game.camY += (targetY - g_game.camY) * 0.16f;
+            float viewW = static_cast<float>(g_gfx.viewWidth()) / g_game.camZoom;
+            float viewH = static_cast<float>(g_gfx.viewHeight()) / g_game.camZoom;
+            float rw = static_cast<float>(g_game.roomWidthPx), rh = static_cast<float>(g_game.roomHeightPx);
+            float bx = rw < viewW ? -(viewW - rw) * 0.5f : -64.0f;
+            float by = rh < viewH ? -(viewH - rh) * 0.5f : -18.0f;
+            float bw = std::max(rw + 128.0f, viewW);
+            float bh = std::max(rh + 36.0f, viewH);
+            g_game.camX = std::max(bx + viewW * 0.5f, std::min(bx + bw - viewW * 0.5f, g_game.camX));
+            g_game.camY = std::max(by + viewH * 0.5f, std::min(by + bh - viewH * 0.5f, g_game.camY));
         } else {
             g_game.camX = 88.0f;
             g_game.camY = 88.0f;
@@ -2588,18 +3061,45 @@ void updateGame(float dt) {
 
     // Hazards, Spikes & Loot pickup
     const bool gracePassed = g_game.roomEntryGraceMs <= 0.0f;
-    for (const auto& h : g_game.hazards) {
-        if (!gracePassed) break;
+    if (g_game.isTutorial && g_game.currentRoom && g_game.currentRoom->tutorialStep == 3) {
         for (auto& lp : g_game.localPlayers) {
-            if (!lp.state.downed && lp.dodgeMs <= 0.0f && lp.grappleMs <= 0.0f && lp.lanceChargeMs <= 0.0f && dist2(lp.state.x, lp.state.y, h.x, h.y) < 10.0f) { // mid-grapple flight passes over lava / acid
+            if (lp.state.x < 94.0f) continue;
+            float safeY = std::max(28.0f, std::min(148.0f, lp.state.y));
+            lp.dodgeMs = 0.0f;
+            lp.state.dodging = false;
+            lp.state.x = 76.0f;
+            lp.state.y = safeY;
+            lp.state.vx = lp.state.vy = 0.0f;
+            auto& fx = lp.state.statusEffects;
+            fx.erase(std::remove_if(fx.begin(), fx.end(), [](const ActiveStatusEffect& e) { return e.id == StatusEffectId::Burning; }), fx.end());
+            spawnParticles(76.0f, safeY, 0xffe066, 6);
+            showToast("Use your Bow to shoot across the lava!", 0xffe066);
+        }
+    }
+    for (auto& h : g_game.hazards) {
+        h.tickMs = std::max(0.0f, h.tickMs - dt);
+        if (!gracePassed) continue;
+        bool anyHit = false;
+        for (auto& lp : g_game.localPlayers) {
+            if (lp.state.downed || lp.grappleMs > 0.0f || dist2(lp.state.x, lp.state.y, h.x, h.y) >= h.radius) continue;
+            if (!StatusEffects::has(lp.state.statusEffects, StatusEffectId::Giant)) {
+                bool refreshed = false;
+                for (auto& e : lp.state.statusEffects) {
+                    if (e.id == StatusEffectId::Burning) { e.remainingMs = 3000.0f; refreshed = true; }
+                }
+                if (!refreshed) StatusEffects::add(lp.state.statusEffects, StatusEffectId::Burning, 3000.0f);
+            }
+            if (h.tickMs <= 0.0f) {
+                anyHit = true;
                 damagePlayer(lp, 1);
             }
         }
+        if (anyHit) h.tickMs = 900.0f;
     }
     for (auto& s : g_game.spikes) {
         bool onGrate = false;
         for (const auto& lp : g_game.localPlayers) {
-            if (gracePassed && !lp.state.downed && lp.dodgeMs <= 0.0f && lp.grappleMs <= 0.0f && lp.lanceChargeMs <= 0.0f && std::fabs(lp.state.x - s.x) < 8.0f && std::fabs(lp.state.y - s.y) < 8.0f) onGrate = true;
+            if (gracePassed && !lp.state.downed && lp.dodgeMs <= 0.0f && lp.grappleMs <= 0.0f && dist2(lp.state.x, lp.state.y, s.x, s.y) < 10.0f) onGrate = true;
         }
         if (s.state == 0) {
             if (onGrate) {
@@ -2623,11 +3123,14 @@ void updateGame(float dt) {
             if (onGrate && !s.hitThisCycle) {
                 s.hitThisCycle = true;
                 for (auto& lp : g_game.localPlayers) {
-                    if (!lp.state.downed && lp.dodgeMs <= 0.0f && lp.grappleMs <= 0.0f && lp.lanceChargeMs <= 0.0f && std::fabs(lp.state.x - s.x) < 8.0f && std::fabs(lp.state.y - s.y) < 8.0f) {
-                        lp.spikePinnedMs = std::min(s.timerMs, 250.0f); // brief hold; spikes stay out longer
+                    if (!lp.state.downed && lp.dodgeMs <= 0.0f && lp.grappleMs <= 0.0f && dist2(lp.state.x, lp.state.y, s.x, s.y) < 10.0f) {
+                        if (StatusEffects::has(lp.state.statusEffects, StatusEffectId::Giant)) continue;
+                        lp.spikePinnedMs = std::max(lp.spikePinnedMs, std::min(s.timerMs, 250.0f)); // brief hold; spikes stay out longer
+                        lp.dodgeMs = 0.0f;
                         damagePlayer(lp, 1);
                     }
                 }
+                showToast("Stabbed by spikes!", 0xff5d8f);
             }
             if (s.timerMs <= 0.0f) { s.state = 0; s.timerMs = 0.0f; s.hitThisCycle = false; }
         }
@@ -2703,15 +3206,20 @@ void updateGame(float dt) {
             if (d.isBossGate && !areAllLevel7ChambersCleared()) continue;
             bool entered = false;
             for (const auto& lp : g_game.localPlayers) {
-                if (!lp.state.downed &&
-                    std::fabs(lp.state.x - d.x) <= d.w * 0.5f && std::fabs(lp.state.y - d.y) <= d.h * 0.5f) {
+                if (!lp.state.downed && insideDoorTrigger(d, lp.state.x, lp.state.y)) {
                     entered = true; break;
                 }
             }
             if (entered) {
                 if (d.isTestExit) {
                     GameStartParams gp;
-                    gp.levelIndex = 0; gp.floorSeed = getDailySeed(0); gp.resetRun = true; gp.exitedTestRoom = true;
+                    gp.levelIndex = 0; gp.floorSeed = getDailySeed(0); gp.resetRun = false; gp.exitedTestRoom = true;
+                    gp.hasCarryPlayer = true;
+                    gp.carryPlayer = g_game.localPlayers[0].state;
+                    for (const auto& lp : g_game.localPlayers) gp.carryLocalPlayers.push_back(lp.state);
+                    gp.carrySkeletons = collectCarriedSkeletons();
+                    gp.carryUsedCheats = true;
+                    g_game.enemies.clear();
                     g_scenes.goGame(gp);
                     return;
                 }
@@ -2743,27 +3251,55 @@ void updateGame(float dt) {
             g_game.curPlayer().stamina = g_game.curPlayer().maxStamina;
             g_game.testHealCdMs = 1500.0f;
             g_audio.playSfx(SfxId::Heal);
+            spawnParticles(g_game.curPlayer().x, g_game.curPlayer().y, 0x66ffd9, 10);
             showToast("Full HP & Stamina!", 0x66ffd9);
         }
         g_game.testHealCdMs = std::max(0.0f, g_game.testHealCdMs - dt);
-        if (g_game.curPlayer().x >= 20.5f * 16.0f && g_game.enemies.empty()) {
-            g_game.testSpawnCdMs -= dt;
-            if (g_game.testSpawnCdMs <= 0.0f) {
-                g_game.testSpawnCdMs = 1500.0f;
-                const auto& pool = Data::BIOMES[0].enemyPool;
-                for (int k = 0; k < g_game.testWaveCount; ++k) {
-                    std::string eid = pool[std::rand() % pool.size()];
-                    const auto* ed = Data::findEnemy(eid);
-                    char uid[32]; std::snprintf(uid, sizeof(uid), "tw_%d", g_game.projSeq++);
-                    spawnEnemyEntity(uid, eid, static_cast<float>(23 * 16 + std::rand() % 120),
-                                     static_cast<float>(5 * 16 + std::rand() % 320),
-                                     static_cast<float>(ed ? ed->hp : 5), static_cast<float>(ed ? ed->hp : 5), false, false);
+        bool anyOutside = false, anyInside = false, anyAlive = false;
+        for (const auto& lp : g_game.localPlayers) {
+            if (lp.state.downed) continue;
+            anyAlive = true;
+            if (lp.state.x < 20.0f * 16.0f) anyOutside = true;
+            if (lp.state.x >= 21.0f * 16.0f) anyInside = true;
+        }
+        bool allOutside = anyAlive && !anyInside && anyOutside;
+        if (anyAlive && isRoomAuthority()) {
+            if (allOutside) {
+                // Leaving the dungeon half clears the wave and resets its size
+                g_game.testSpawnCdMs = 0.0f;
+                g_game.testWaveCount = 4;
+                if (!g_game.enemies.empty()) {
+                    g_game.enemies.clear();
+                    if (g_game.currentRoom) g_game.currentRoom->enemies.clear();
                 }
-                g_game.testWaveCount = std::min(10, g_game.testWaveCount + 1);
+            } else if (anyInside && g_game.enemies.empty()) {
+                if (g_game.testSpawnCdMs > 0.0f) g_game.testSpawnCdMs -= dt;
+                if (g_game.testSpawnCdMs <= 0.0f) {
+                    // One random enemy type per wave (the training dummy is excluded)
+                    int idx = 1 + std::rand() % (Data::ENEMY_COUNT - 1);
+                    const auto& def = Data::ENEMIES[idx];
+                    const auto& pp = g_game.curPlayer();
+                    for (int k = 0; k < g_game.testWaveCount; ++k) {
+                        float sx = static_cast<float>(22 * 16 + 8 + std::rand() % (8 * 16 + 1));
+                        float sy = static_cast<float>(3 * 16 + 8 + std::rand() % (26 * 16 + 1));
+                        for (int attempt = 0; attempt < 15; ++attempt) {
+                            float cx = static_cast<float>(22 * 16 + 8 + std::rand() % (8 * 16 + 1));
+                            float cy = static_cast<float>(3 * 16 + 8 + std::rand() % (26 * 16 + 1));
+                            bool clearOfLava = true;
+                            for (const auto& h : g_game.hazards)
+                                if (dist2(cx, cy, h.x, h.y) < 16.0f) { clearOfLava = false; break; }
+                            if (dist2(cx, cy, pp.x, pp.y) >= 48.0f && clearOfLava) { sx = cx; sy = cy; break; }
+                        }
+                        char uid[32]; std::snprintf(uid, sizeof(uid), "tw_%d", g_game.projSeq++);
+                        spawnEnemyEntity(uid, def.id, sx, sy, static_cast<float>(def.hp), static_cast<float>(def.hp), false, false);
+                    }
+                    showToast("Dungeon Wave: " + std::to_string(g_game.testWaveCount) + "x " + def.name, 0xff8fab);
+                    g_game.testWaveCount++;
+                    g_game.testSpawnCdMs = 450.0f;
+                }
             }
         }
     }
-
     // Nyarlathotep summoning trigger in Level 7 boss room
     if (g_game.levelIndex == 6 && g_game.nyarWaitToastCdMs > 0.0f)
         g_game.nyarWaitToastCdMs = std::max(0.0f, g_game.nyarWaitToastCdMs - dt);
@@ -2869,6 +3405,10 @@ void updateGame(float dt) {
             auto& rp = kv.second;
             rp.hitFlashMs = std::max(0.0f, rp.hitFlashMs - dt);
             rp.reviveAnimMs = std::max(0.0f, rp.reviveAnimMs - dt);
+            if (!rp.snap.downed && StatusEffects::has(rp.snap.statusEffects, StatusEffectId::Burning) &&
+                static_cast<float>(std::rand()) / static_cast<float>(RAND_MAX) < dt / 85.0f) {
+                spawnFireParticles(rp.displayX, rp.displayY, 2);
+            }
             float lerp = 1.0f - std::exp(-dt * 0.022f);
             float d = dist2(rp.displayX, rp.displayY, rp.snap.x, rp.snap.y);
             if (d > 48.0f) { rp.displayX = rp.snap.x; rp.displayY = rp.snap.y; }
@@ -2882,47 +3422,7 @@ void updateGame(float dt) {
         if (g_game.pstateTimerMs >= 45.0f) {
             g_game.pstateTimerMs = 0.0f;
             const auto& ps = g_game.curPlayer();
-            Net::Json pj = Net::Json::object();
-            pj.set("id", ps.id); pj.set("name", ps.name); pj.set("paletteId", ps.paletteId);
-            if (!ps.petId.empty()) pj.set("petId", ps.petId);
-            pj.set("gx", ps.gx); pj.set("gy", ps.gy);
-            pj.set("x", std::round(ps.x * 10.0) / 10.0);
-            pj.set("y", std::round(ps.y * 10.0) / 10.0);
-            pj.set("vx", static_cast<int>(std::lround(ps.vx))); pj.set("vy", static_cast<int>(std::lround(ps.vy)));
-            pj.set("aimAngle", std::round(ps.aimAngle * 1000.0) / 1000.0);
-            pj.set("hp", ps.hp); pj.set("maxHp", ps.maxHp);
-            pj.set("shield", ps.shield);
-            pj.set("stamina", ps.stamina); pj.set("maxStamina", ps.maxStamina);
-            pj.set("shards", ps.shards);
-            pj.set("downed", ps.downed); pj.set("downedTimerMs", ps.downedTimerMs);
-            pj.set("dodging", ps.dodging); pj.set("activeSlot", ps.activeSlot);
-            pj.set("inExitReady", ps.inExitReady);
-            pj.set("animState", ps.animState); pj.set("flipX", ps.flipX);
-
-            Net::Json inv = Net::Json::array();
-            for (int s = 0; s < 3; ++s) {
-                if (!ps.inventory[s].valid) { inv.push(Net::Json()); continue; }
-                const auto& it = ps.inventory[s];
-                Net::Json ij = Net::Json::object();
-                ij.set("instanceId", it.instanceId); ij.set("id", it.id); ij.set("name", it.name);
-                ij.set("category", it.category == ItemCategory::Weapon ? "weapon" : (it.category == ItemCategory::Consumable ? "consumable" : "artifact"));
-                ij.set("rarity", Data::rarityName(it.rarity));
-                ij.set("description", it.description);
-                ij.set("uses", it.uses); ij.set("maxUses", it.maxUses); ij.set("iconKey", it.iconKey);
-                inv.push(ij);
-            }
-            pj.set("inventory", inv);
-
-            Net::Json stArr = Net::Json::array();
-            for (const auto& se : ps.statusEffects) {
-                Net::Json sj = Net::Json::object();
-                sj.set("id", Data::statusMeta(se.id).key);
-                sj.set("remainingMs", se.remainingMs);
-                sj.set("isPositive", se.isPositive);
-                stArr.push(sj);
-            }
-            pj.set("statusEffects", stArr);
-
+            Net::Json pj = Net::snapshotToJson(ps);
             Net::Json ownProjs = Net::Json::array();
             int pn = 0;
             for (const auto& pr : g_game.projectiles) {
@@ -2933,6 +3433,9 @@ void updateGame(float dt) {
                 sp.set("color", static_cast<int>(pr.color)); sp.set("fromPlayer", true);
                 sp.set("ownerId", pr.ownerId); sp.set("damage", pr.damage);
                 if (pr.burns) sp.set("burns", true);
+                if (pr.scale != 1.0f) sp.set("scale", pr.scale);
+                if (pr.spinSpeed != 0.0f) sp.set("spinSpeed", pr.spinSpeed);
+                if (pr.rotateToVelocity) sp.set("rotateToVelocity", true);
                 if (pr.starBomb) { sp.set("starBomb", true); sp.set("textureKey", "item_star_bomb"); }
                 else sp.set("textureKey", pr.textureKey);
                 ownProjs.push(sp);
@@ -2973,8 +3476,12 @@ void updateGame(float dt) {
                     po.set("uid", pr.uid); po.set("gx", g_game.currentRoom->gx); po.set("gy", g_game.currentRoom->gy);
                     po.set("x", pr.x); po.set("y", pr.y); po.set("vx", pr.vx); po.set("vy", pr.vy);
                     po.set("color", static_cast<int>(pr.color)); po.set("fromPlayer", false);
-                    po.set("ownerId", "enemy"); po.set("damage", pr.damage);
+                    po.set("ownerId", pr.ownerId.empty() ? "enemy" : pr.ownerId); po.set("damage", pr.damage);
+                    po.set("burns", pr.burns);
                     po.set("textureKey", pr.textureKey);
+                    if (pr.scale != 1.0f) po.set("scale", pr.scale);
+                    po.set("spinSpeed", pr.spinSpeed);
+                    po.set("rotateToVelocity", pr.rotateToVelocity);
                     epArr.push(po);
                 }
                 rs.set("projectiles", epArr);
@@ -3064,9 +3571,9 @@ void updateGame(float dt) {
                 }
                 ws.set("roomStates", rStates);
                 Net::Json plArr = Net::Json::array();
-                if (g_game.ownStateJson.isObject()) plArr.push(g_game.ownStateJson);
+                if (g_game.ownStateJson.isObject()) plArr.push(Net::withoutProjectiles(g_game.ownStateJson));
                 for (const auto& kv : g_game.remoteStateJson)
-                    if (g_net.findPlayer(kv.first)) plArr.push(kv.second);
+                    if (g_net.findPlayer(kv.first)) plArr.push(Net::withoutProjectiles(kv.second));
                 ws.set("players", plArr);
                 g_net.broadcastWorldSync(ws);
             }
@@ -3147,8 +3654,8 @@ static void drawWanderingEyeTrailFrom(float sx, float sy, int gx, int gy) {
         for (float d = 16.0f + phase; d < dist; d += spacing) {
             const float pulse = 0.6f + 0.4f * std::sin(now * 0.006f - d * 0.12f);
             const float x = std::round(sx + ux * d), y = std::round(sy + uy * d);
-            g_gfx.fillCircle(x, y, 5.0f, 0x8b5cf6, 0.22f * pulse);
-            g_gfx.fillCircle(x, y, 1.8f, 0xd8bfff, 0.75f * pulse);
+            g_gfx.fillCircle(x, y, 5.0f, 0x8b5cf6, 0.22f * pulse, 20, BlendMode::Additive);
+            g_gfx.fillCircle(x, y, 1.8f, 0xd8bfff, 0.75f * pulse, 20, BlendMode::Additive);
         }
     }
 }
@@ -3237,15 +3744,26 @@ void renderGame() {
     }
 
     // 3. Hazards (animated lava/acid) & Spikes & Slime splatters & Comet trail
-    int lavaFrame = (static_cast<int>(g_game.elapsedMs / 360.0f) % 2);
+    int lavaFrame = static_cast<int>(g_game.elapsedMs / 260.0f) % 3;
+    char lavaKey[16];
+    std::snprintf(lavaKey, sizeof(lavaKey), isAcidLavaFloor() ? "tile_acid_%d" : "tile_lava_%d", lavaFrame);
+    const bool drawRim = room.type == RoomType::Hazard && !room.isTutorialRoom;
+    auto hasHazardAt = [&](int tx, int ty) {
+        for (const auto& o : g_game.hazards)
+            if (static_cast<int>(o.x / 16.0f) == tx && static_cast<int>(o.y / 16.0f) == ty) return true;
+        return false;
+    };
     for (const auto& h : g_game.hazards) {
-        const char* tkey = isAcidLavaFloor()
-            ? (lavaFrame ? "tile_acid_1" : "tile_acid_0")
-            : (lavaFrame ? "tile_lava_1" : "tile_lava_0");
-        g_gfx.drawSpriteKey(tkey, h.x, h.y);
-        float ga = 0.22f + 0.1f * std::sin(g_game.elapsedMs * 0.004f + h.phase);
-        g_gfx.drawSprite(Assets::TexId::glow_soft, h.x, h.y, 0, 0.95f, 0.95f, 0.0f,
-                         isAcidLavaFloor() ? 0x66ff33u : 0xff6b1au, ga, false, 0.5f, 0.5f, BlendMode::Additive);
+        g_gfx.drawSpriteKey(lavaKey, h.x, h.y);
+        if (drawRim) {
+            int tx = static_cast<int>(h.x / 16.0f), ty = static_cast<int>(h.y / 16.0f);
+            float px = tx * 16.0f, py = ty * 16.0f;
+            uint32_t rimCol = isAcidLavaFloor() ? 0x0b2b14u : 0x2b1008u;
+            if (!hasHazardAt(tx, ty - 1)) g_gfx.fillRect(px, py, 16.0f, 1.0f, rimCol, 0.85f);
+            if (!hasHazardAt(tx, ty + 1)) g_gfx.fillRect(px, py + 15.0f, 16.0f, 1.0f, rimCol, 0.85f);
+            if (!hasHazardAt(tx - 1, ty)) g_gfx.fillRect(px, py, 1.0f, 16.0f, rimCol, 0.85f);
+            if (!hasHazardAt(tx + 1, ty)) g_gfx.fillRect(px + 15.0f, py, 1.0f, 16.0f, rimCol, 0.85f);
+        }
     }
     for (const auto& s : g_game.spikes) {
         // Mirrors Phaser: tinted idle while arming, mid only for the last 160ms; mid again for the last 140ms of the extended phase
@@ -3260,7 +3778,15 @@ void renderGame() {
         g_gfx.drawSprite(sid, s.x, s.y, 0, 1.0f, 1.0f, 0.0f, armingTint ? 0xffe066u : 0xffffffu);
     }
     for (const auto& sp : g_game.slimeSplatters) {
-        g_gfx.fillCircle(sp.x, sp.y, sp.radius, sp.fromEnemy ? 0xa6ff4du : 0x66ff33u, 0.45f);
+        const bool en = sp.fromEnemy;
+        const float fa = sp.lifeMs < 1000.0f ? std::max(0.0f, sp.lifeMs / 1000.0f) : 1.0f;
+        const uint32_t base = en ? 0x4d7c0fu : 0x65a30du;
+        g_gfx.fillCircle(sp.x, sp.y, en ? 11.0f : 13.0f, base, 0.72f * fa);
+        g_gfx.fillCircle(sp.x - 6.0f, sp.y + 3.0f, en ? 5.0f : 7.0f, base, 0.72f * fa);
+        g_gfx.fillCircle(sp.x + 7.0f, sp.y - 2.0f, en ? 5.0f : 6.0f, base, 0.72f * fa);
+        g_gfx.fillCircle(sp.x + 2.0f, sp.y + 7.0f, en ? 4.0f : 5.0f, base, 0.72f * fa);
+        g_gfx.fillCircle(sp.x - 3.0f, sp.y - 3.0f, en ? 4.0f : 6.0f, 0xa6ff4d, 0.55f * fa);
+        g_gfx.fillCircle(sp.x + 4.0f, sp.y + 2.0f, en ? 3.0f : 4.0f, 0xa6ff4d, 0.55f * fa);
     }
     for (const auto& cn : g_game.cometNodes) {
         float a = std::min(1.0f, std::max(0.0f, cn.lifeMs / 400.0f));
@@ -3282,9 +3808,9 @@ void renderGame() {
             uint32_t bc = g_game.mirrorBeamLit ? 0x66ffd9u : 0x6ef3ffu;
             for (size_t i = 1; i < g_game.mirrorBeamPts.size(); ++i) {
                 g_gfx.drawLine(g_game.mirrorBeamPts[i-1].first, g_game.mirrorBeamPts[i-1].second,
-                               g_game.mirrorBeamPts[i].first, g_game.mirrorBeamPts[i].second, 3.5f, bc, 0.35f);
+                               g_game.mirrorBeamPts[i].first, g_game.mirrorBeamPts[i].second, 4.0f, bc, 0.35f);
                 g_gfx.drawLine(g_game.mirrorBeamPts[i-1].first, g_game.mirrorBeamPts[i-1].second,
-                               g_game.mirrorBeamPts[i].first, g_game.mirrorBeamPts[i].second, 1.2f, 0xffffff, 0.95f);
+                               g_game.mirrorBeamPts[i].first, g_game.mirrorBeamPts[i].second, 1.5f, 0xffffff, 0.95f);
             }
         }
         g_gfx.drawSprite(Assets::TexId::obj_emitter, room.beamEmitterTx * 16.0f + 8.0f, room.beamEmitterTy * 16.0f + 8.0f);
@@ -3319,7 +3845,7 @@ void renderGame() {
         g_gfx.drawSprite(Assets::TexId::obj_reset_rune, 88.0f, 88.0f, 0, 1.0f, 1.0f, 0.0f, 0x66ffd9);
         g_gfx.drawText(88.0f, 76.0f, "PLAY", 8.0f, 0x66ffd9, 0.5f, 0.5f);
         for (const auto& sr : room.simonRunes) {
-            bool lit = (g_game.simonFlashRune == sr.idx);
+            bool lit = (g_game.simonFlashRune == sr.idx) || (g_game.simonTapRune == sr.idx);
             g_gfx.drawSprite(lit ? Assets::TexId::obj_plate_lit : Assets::TexId::obj_plate,
                              sr.tx * 16.0f + 8.0f, sr.ty * 16.0f + 8.0f, 0, 1.0f, 1.0f, 0.0f, sr.color);
         }
@@ -3333,6 +3859,8 @@ void renderGame() {
         const char* dr  = InputManager::actionText(g_game.curActor().scheme, GameAction::Drop);
         const char* mp  = InputManager::actionText(g_game.curActor().scheme, GameAction::Map);
         const char* ps  = InputManager::actionText(g_game.curActor().scheme, GameAction::Pause);
+        const char* pv  = InputManager::actionText(g_game.curActor().scheme, GameAction::PrevSlot);
+        const char* nx  = InputManager::actionText(g_game.curActor().scheme, GameAction::NextSlot);
         switch (room.tutorialStep) {
             case 0:
                 g_gfx.drawText(88, 24, "1. MOVEMENT", 6, 0x66ffd9, 0.5f, 0.5f);
@@ -3353,7 +3881,7 @@ void renderGame() {
                 break;
             case 3:
                 g_gfx.drawText(56, 24, "4. RANGED COMBAT", 6, 0x66ffd9, 0.5f, 0.5f);
-                g_gfx.drawText(56, 36, "EQUIP BOW & SHOOT", 6, 0xffe066, 0.5f, 0.5f);
+                g_gfx.drawText(56, 36, std::string("EQUIP BOW: ") + pv + "/" + nx, 6, 0xffe066, 0.5f, 0.5f);
                 g_gfx.drawText(56, 144, "SHOOT ACROSS LAVA!", 6, 0xb8a1ff, 0.5f, 0.5f);
                 break;
             case 4:
@@ -3365,25 +3893,38 @@ void renderGame() {
             case 5:
                 g_gfx.drawText(88, 24, "6. REAL COMBAT", 6, 0x66ffd9, 0.5f, 0.5f);
                 g_gfx.drawText(88, 36, "DODGE SHOTS & DEFEAT FOES!", 6, 0xffe066, 0.5f, 0.5f);
+                g_gfx.drawText(88, 144, std::string("USE POTION IN SLOT 2: ") + atk, 6, 0xb8a1ff, 0.5f, 0.5f);
                 break;
             case 6:
                 g_gfx.drawText(88, 24, "7. DUNGEON PUZZLES", 6, 0x66ffd9, 0.5f, 0.5f);
                 g_gfx.drawText(88, 36, "STEP PLATES: 1 -> 2 -> 3", 6, 0xffe066, 0.5f, 0.5f);
+                g_gfx.drawText(88, 142, "SOLVE PUZZLES FOR LOOT!", 6, 0xb8a1ff, 0.5f, 0.5f);
                 break;
             case 7:
                 g_gfx.drawText(88, 24, "8. SECRET PASSAGES", 6, 0x66ffd9, 0.5f, 0.5f);
-                g_gfx.drawText(88, 38, "THROW STAR BOMB AT", 6, 0xffe066, 0.5f, 0.5f);
-                g_gfx.drawText(88, 50, "CRACKED EAST WALL ->", 6, 0xffe066, 0.5f, 0.5f);
+                g_gfx.drawText(88, 38, "EQUIP STAR BOMB & THROW AT", 6, 0xffe066, 0.5f, 0.5f);
+                g_gfx.drawText(88, 50, "THE CRACKED EAST WALL ->", 6, 0xffe066, 0.5f, 0.5f);
                 break;
             case 8:
                 g_gfx.drawText(88, 24, "9. FINAL TRIAL", 6, 0x66ffd9, 0.5f, 0.5f);
                 g_gfx.drawText(88, 36, "DEFEAT FOES TO OPEN EXIT!", 6, 0xffe066, 0.5f, 0.5f);
                 break;
         }
+        if (room.tutorialSkipDoor) {
+            g_gfx.drawText(24, 74, g_game.tutorialReturnToMenu ? "<- SKIP (MENU)" : "<- SKIP", 6, 0xf49ac1, 0.0f, 0.5f);
+        }
+        if (room.tutorialExitDoor) {
+            g_gfx.drawText(152, 74, g_game.tutorialReturnToMenu ? "MENU ->" : "LEVEL 1 ->", 6, 0xffe066, 1.0f, 0.5f);
+        }
     }
     if (room.isTestRoom) {
         g_gfx.fillCircle(15 * 16 + 8, 26 * 16 + 8, 12.0f, 0x16a34a, 0.35f);
         g_gfx.strokeCircle(15 * 16 + 8, 26 * 16 + 8, 12.0f, 1.0f, 0x66ffd9, 0.9f);
+        g_gfx.fillRect(20 * 16, 16 * 16 + 8 - 40, 16.0f, 80.0f, 0xff5d8f, 0.14f);
+        g_gfx.drawText(21 * 16 + 8, 16 * 16 + 8, "DUNGEON ->", 8.0f, 0xff8fab, 0.0f, 0.5f);
+        g_gfx.drawSprite(Assets::TexId::glow_soft, 15 * 16 + 8, 26 * 16 + 8, 0, 1.3f, 1.3f, 0.0f, 0x66ffd9, 0.32f, false, 0.5f, 0.5f, BlendMode::Additive);
+        g_gfx.fillRect(15 * 16 + 8 - 5.0f, 26 * 16 + 8 - 1.5f, 10.0f, 3.0f, 0x66ffd9, 0.95f);
+        g_gfx.fillRect(15 * 16 + 8 - 1.5f, 26 * 16 + 8 - 5.0f, 3.0f, 10.0f, 0x66ffd9, 0.95f);
         g_gfx.drawText(15 * 16 + 8, 26 * 16 - 8, "HEAL", 8.0f, 0x66ffd9, 0.5f, 0.5f);
         g_gfx.drawText(22, 16 * 16 + 8, "EXIT", 8.0f, 0x66ffd9, 0.0f, 0.5f);
     }
@@ -3517,13 +4058,13 @@ void renderGame() {
         float sx0 = (room.isTutorialRoom && room.tutorialStep == 2) ? 116.0f : 88.0f;
         float sy0 = (room.isTutorialRoom && room.tutorialStep == 2) ? 108.0f : 84.0f;
         g_gfx.drawSprite(Assets::TexId::obj_shrine, sx0, sy0, 0, 1.0f, 1.0f, 0.0f, 0xffffff,
-                         hasActorUsedHealing(room, g_game.curPlayer().id) ? 0.45f : 1.0f);
+                         room.healingUsed ? 0.45f : 1.0f);
       });
     }
     if (room.type == RoomType::Event) {
         queueDraw(0.0f, [&]() {
             g_gfx.drawSprite(Assets::TexId::obj_altar, 88.0f, 84.0f, 0, 1.0f, 1.0f, 0.0f, 0xffffff,
-                             hasActorUsedEvent(room, g_game.curPlayer().id) ? 0.45f : 1.0f);
+                             room.eventUsed ? 0.45f : 1.0f);
         });
     }
     if (room.type == RoomType::Anvil) {
@@ -3579,35 +4120,34 @@ void renderGame() {
     for (const auto& sk : g_game.skeletons) {
         if (!sk.alive) continue;
         int f = (static_cast<int>(g_game.elapsedMs / 240.0f) % 2);
-        queueDraw(3000.0f, [f, x = sk.x, y = sk.y, flip = sk.flipX, hit = sk.hitFlashMs > 0.0f]() {
-            g_gfx.drawSprite(Assets::TexId::ally_skeleton, x, y, f, 1.0f, 1.0f, 0.0f,
+        float rt = std::min(1.0f, sk.riseMs / SKELETON_RISE_MS) - 1.0f;
+        float rv = rt * rt * (2.70158f * rt + 1.70158f) + 1.0f; // Back.Out
+        queueDraw(3000.0f, [f, x = sk.x, y = sk.y + 6.0f * (1.0f - rv), sy = 0.2f + 0.8f * rv, flip = sk.flipX, hit = sk.hitFlashMs > 0.0f]() {
+            g_gfx.drawSprite(Assets::TexId::ally_skeleton, x, y, f, 1.0f, sy, 0.0f,
                              hit ? 0xff5d8fu : 0xffffffu, 1.0f, flip);
         });
     }
 
-    if (g_game.playerPet.active && g_game.playerPet.def) {
-        const auto& pet = g_game.playerPet;
+    auto queuePet = [&queueDraw](const ActivePet& pet) {
         queueDraw(2000.0f, [&pet]() {
-            g_gfx.fillEllipse(pet.x, pet.y + 5.0f, 9.0f * pet.def->scale * 0.5f, 4.0f * pet.def->scale * 0.5f, 0x0b0917, 0.45f);
+            float shadowScale = std::max(0.55f, 1.0f - pet.z * 0.045f);
+            g_gfx.fillEllipse(pet.x, pet.y + 5.0f, 9.0f * pet.def->scale * 0.5f * shadowScale, 4.0f * pet.def->scale * 0.5f * shadowScale, 0x0b0917, 0.45f);
         });
         queueDraw(pet.z > 3.0f ? 5000.0f : pet.y + 4.0f, [&pet]() {
             std::string ptex = std::string("pet_") + pet.def->id;
+            std::string pid = pet.def->id;
+            float alpha = (pid == "phantom_kitty" || pid == "starlight_wisp") ? 0.86f : 1.0f;
             g_gfx.drawSpriteKey(ptex.c_str(), pet.x, pet.y - pet.z + pet.visualY, pet.frame, pet.def->scale, pet.def->scale,
-                                0.0f, 0xffffff, 1.0f, pet.facingLeft);
+                                0.0f, 0xffffff, alpha, pet.facingLeft);
         });
-    }
+    };
+    if (g_game.playerPet.active && g_game.playerPet.def) queuePet(g_game.playerPet);
 
     // Remote Players
     for (const auto& kv : g_game.remotePlayers) {
         const auto& rp = kv.second;
         if (rp.snap.gx != room.gx || rp.snap.gy != room.gy) continue;
-        if (rp.pet.active && rp.pet.def) {
-            queueDraw(rp.pet.z > 3.0f ? 5000.0f : rp.pet.y + 4.0f, [&rp]() {
-                std::string pt = std::string("pet_") + rp.pet.def->id;
-                g_gfx.drawSpriteKey(pt.c_str(), rp.pet.x, rp.pet.y - rp.pet.z + rp.pet.visualY, rp.pet.frame,
-                                    rp.pet.def->scale, rp.pet.def->scale, 0.0f, 0xffffff, 1.0f, rp.pet.facingLeft);
-            });
-        }
+        if (rp.pet.active && rp.pet.def) queuePet(rp.pet);
         if (rp.reviveAnimMs > 0.0f) continue;
         queueDraw(rp.displayY + 6.0f - 0.001f, [&rp]() { drawPlayerCape(rp.cape, rp.snap); });
         if (!rp.snap.downed && rp.snap.paletteId == "flames") {
@@ -3627,6 +4167,7 @@ void renderGame() {
         std::string ptex = "player_" + rp.snap.paletteId;
         g_gfx.drawSpriteKey(ptex.c_str(), rp.displayX, rp.displayY, frame, sc, sc, 0.0f, tint, 1.0f, rp.snap.flipX, 0.5f, 0.5f, BlendMode::Alpha, tm);
         if (!g_save.settings().hideUsernames) {
+            { float tw, th; g_gfx.measureText(rp.snap.name, 8.0f, 0.0f, tw, th); g_gfx.fillRect(rp.displayX - tw * 0.5f - 2.0f, rp.displayY - 14.0f - th * 0.5f - 1.0f, tw + 4.0f, th + 2.0f, 0x000000, 0.18f); }
             g_gfx.drawText(rp.displayX, rp.displayY - 14.0f, rp.snap.name, 8.0f, 0xffe066, 0.5f, 0.5f);
         }
         });
@@ -3684,6 +4225,7 @@ void renderGame() {
         }
         if (g_localCoopActive && !g_save.settings().hideUsernames) {
             static const uint32_t tagCols[4] = { 0x66ffd9, 0xffe066, 0xf49ac1, 0x6ef3ff };
+            { float tw, th; g_gfx.measureText(ps.name, 8.0f, 0.0f, tw, th); g_gfx.fillRect(ps.x - tw * 0.5f - 2.0f, ps.y - 12.0f - th - 1.0f, tw + 4.0f, th + 2.0f, 0x000000, 0.18f); }
             g_gfx.drawText(ps.x, ps.y - 12.0f, ps.name, 8.0f, tagCols[lp.slotIndex % 4], 0.5f, 1.0f);
         }
         });
@@ -3726,8 +4268,16 @@ void renderGame() {
         float t = 1.0f - std::max(0.0f, fx.lifeMs / std::max(1.0f, fx.maxLifeMs));
         float alpha = 1.0f - t;
         if (fx.kind == TransientFx::Kind::Particle) {
-            float sc = (fx.s1 >= 0.0f) ? fx.scale + (fx.s1 - fx.scale) * t : fx.scale;
-            g_gfx.drawSpriteKey(fx.texKey.c_str(), fx.x, fx.y, 0, sc, sc, 0.0f, fx.color, alpha);
+            float te = t;
+            float px = fx.x, py = fx.y;
+            if (fx.a0 > 0.0f) {
+                te = 1.0f - (1.0f - t) * (1.0f - t);
+                px += fx.x1 * te;
+                py += fx.y1 * te;
+                alpha = fx.a0 * (1.0f - te);
+            }
+            float sc = (fx.s1 >= 0.0f) ? fx.scale + (fx.s1 - fx.scale) * te : fx.scale;
+            g_gfx.drawSpriteKey(fx.texKey.c_str(), px, py, 0, sc, sc, 0.0f, fx.color, alpha);
         } else if (fx.kind == TransientFx::Kind::CircleRing) {
             float rad = fx.r0 + (fx.r1 - fx.r0) * t;
             g_gfx.fillCircle(fx.x, fx.y, rad, fx.color, 0.25f * alpha);
@@ -3741,6 +4291,12 @@ void renderGame() {
             float sc = 1.0f + 0.2f * std::sin(t * 20.0f);
             g_gfx.drawSprite(Assets::TexId::item_decoy_plush, fx.x, fx.y, 0, sc, sc);
         }
+    }
+
+    for (const auto& h : g_game.hazards) {
+        float ga = 0.24f + 0.08f * std::sin(g_game.elapsedMs * 0.004f + h.phase);
+        g_gfx.drawSprite(Assets::TexId::glow_soft, h.x, h.y, 0, 0.95f, 0.95f, 0.0f,
+                         isAcidLavaFloor() ? 0x66ff33u : 0xff6b1au, ga, false, 0.5f, 0.5f, BlendMode::Additive);
     }
 
     for (const auto& pg : propGlows) {

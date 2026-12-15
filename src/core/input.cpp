@@ -2,6 +2,7 @@
 #include "core/save.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <psp2/ctrl.h>
 #include <psp2/touch.h>
 
@@ -87,10 +88,12 @@ NavDir navFromPad(uint32_t held, float lx, float ly) {
 void InputManager::init() {
     sceCtrlSetSamplingModeExt(SCE_CTRL_MODE_ANALOG_WIDE);
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_START);
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_START);
 }
 
 void InputManager::shutdown() {
     sceTouchSetSamplingState(SCE_TOUCH_PORT_BACK, SCE_TOUCH_SAMPLING_STATE_STOP);
+        sceTouchSetSamplingState(SCE_TOUCH_PORT_FRONT, SCE_TOUCH_SAMPLING_STATE_STOP);
 }
 
 ControlScheme InputManager::activeScheme() const {
@@ -174,6 +177,20 @@ void InputManager::poll(float deltaMs) {
         if (p.down & SCE_CTRL_L1) menu_.prevTab = true;
         if (p.down & SCE_CTRL_R1) menu_.nextTab = true;
         if (p.down & SCE_CTRL_SQUARE) menu_.openChat = true;
+    }
+
+    // Front touch panel -> logical 480x270 view (surface has a 1px row above)
+    {
+        SceTouchData t = {};
+        bool down = false;
+        if (sceTouchPeek(SCE_TOUCH_PORT_FRONT, &t, 1) > 0 && t.reportNum > 0) {
+            down = true;
+            menu_.pointerValid = true;
+            menu_.pointerX = static_cast<float>(t.report[0].x) * (960.0f / 1920.0f) * 0.5f;
+            menu_.pointerY = static_cast<float>(t.report[0].y) * (544.0f / 1088.0f) * 0.5f - 1.0f;
+            if (!touchWasDown_) menu_.pointerClick = true;
+        }
+        touchWasDown_ = down;
     }
 
     if (rawNav != NavDir::None) {
@@ -328,3 +345,23 @@ const char* InputManager::actionText(ControlScheme scheme, GameAction act) {
 
 const char* InputManager::schemeLabel(ControlScheme scheme) { return layoutFor(scheme).name; }
 const char* InputManager::schemeDescription(ControlScheme scheme) { return layoutFor(scheme).description; }
+
+bool InputManager::movesWithRightStick(ControlScheme scheme) { return layoutFor(scheme).moveRight; }
+bool InputManager::hasAltAttack(ControlScheme scheme) { return layoutFor(scheme).hasAltAttack; }
+
+const char* InputManager::attackPrimaryIcon(ControlScheme scheme) {
+    switch (layoutFor(scheme).attack) {
+        case A:     return "ps_cross";
+        case B:     return "ps_circle";
+        case X:     return "ps_square";
+        case Y:     return "ps_triangle";
+        case LB:    return "ps_l1";
+        case RB:    return "ps_r1";
+        case LT:    return "ps_l2";
+        case RT:    return "ps_r2";
+        case BACK:  return "ps_back";
+        case START: return "ps_start";
+        default:    return "ps_cross";
+    }
+}
+

@@ -52,6 +52,8 @@ public:
     void shutdown();
     void update();
     bool inRoom() const { return room_ != nullptr; }
+    // True from a rejoin after the app was suspended until the host's start message arrives (see rejoinAfterResume)
+    bool rejoining() const { return rejoining_; }
 
     LobbyPlayer* findPlayer(const std::string& peerId);
     LobbyPlayer* self() { return findPlayer(localPeerId); }
@@ -86,6 +88,8 @@ public:
     std::function<void()> onPlayAgain;
     std::function<void(const std::string& sender, const std::string& text)> onChatMessage;
     std::function<void(const std::string& message)> onConnectionError;
+    // A rejoin after resuming the app started (failed == false) or was given up (failed == true)
+    std::function<void(bool failed)> onRejoin;
 
 private:
     enum Channel { CH_LOBBY, CH_START, CH_PSTATE, CH_WSYNC, CH_RSYNC, CH_ATTACK, CH_INTERACT, CH_PLAYAGAIN, CH_CHAT, CH_PEER_LEFT, CH_COUNT };
@@ -113,6 +117,17 @@ private:
     int relaySeq_ = 0;
     int relaysUp_ = 0;
     int64_t nextHeartbeatMs_ = 0;
+    bool rejoining_ = false;
+    std::string rejoinCode_;
+    int64_t rejoinNextTryMs_ = 0;
+    int64_t rejoinGiveUpMs_ = 0;
+    int64_t rejoinStartWaitMs_ = 0;
+
+    bool takeResumeEvent();
+    void dropConnection();
+    void rejoinAfterResume();
+    void updateRejoin();
+    void failRejoin();
 
     void loadNetOverrides();
     void connectRoom(const std::string& code, bool isHost);

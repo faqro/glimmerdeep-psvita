@@ -36,7 +36,7 @@ public:
     // Primitives
     void fillRect(float x, float y, float w, float h, uint32_t rgb, float alpha = 1.0f);
     void strokeRect(float x, float y, float w, float h, float thickness, uint32_t rgb, float alpha = 1.0f);
-    void fillCircle(float cx, float cy, float radius, uint32_t rgb, float alpha = 1.0f, int segments = 20);
+    void fillCircle(float cx, float cy, float radius, uint32_t rgb, float alpha = 1.0f, int segments = 20, BlendMode blend = BlendMode::Alpha);
     void strokeCircle(float cx, float cy, float radius, float thickness, uint32_t rgb, float alpha = 1.0f, int segments = 24);
     void fillEllipse(float cx, float cy, float rx, float ry, uint32_t rgb, float alpha = 1.0f, int segments = 20);
     void strokeEllipse(float cx, float cy, float rx, float ry, float thickness, uint32_t rgb, float alpha = 1.0f, int segments = 20);
@@ -153,7 +153,7 @@ private:
 
     int viewW_ = 480;
     bool hasForeground_ = false;
-
+    BlendMode shapeBlend_ = BlendMode::Alpha;
     Surface tv_;
     Surface* cur_ = nullptr;
     float xfScale_ = 1.0f;

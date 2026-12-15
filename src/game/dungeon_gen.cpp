@@ -1033,7 +1033,7 @@ GeneratedFloor generateTestFloor(uint32_t floorSeed) {
         int row = static_cast<int>(idx / cols);
         LootSpawnState l;
         char uid[64];
-        std::snprintf(uid, sizeof(uid), "test_itm_%zu_%s", idx, allIds[idx].c_str());
+        std::snprintf(uid, sizeof(uid), "test_itm_%d_%s", static_cast<int>(idx), allIds[idx].c_str());
         l.uid = uid;
         l.kind = LootSpawnState::Kind::Item;
         l.x = static_cast<float>((2 + col * 2) * 16 + 8);

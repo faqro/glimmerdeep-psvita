@@ -3,7 +3,9 @@
 #include <cstdint>
 #include <ctime>
 #include <vector>
-
+#if defined(__vita__)
+#include <psp2/rtc.h>
+#endif
 // Exact 1:1 port of glimmerdeep/src/utils/SeededGenerator.ts (Mulberry32)
 class SeededRandom {
 public:
@@ -73,11 +75,19 @@ inline uint32_t deriveSeed(uint32_t baseSeed, int a, int b = 0) {
 }
 
 inline uint32_t getDailySeed(int levelIndex = 0) {
-    std::time_t now = std::time(nullptr);
-    std::tm* lt = std::localtime(&now);
-    int y = lt ? (lt->tm_year + 1900) : 2026;
-    int m = lt ? (lt->tm_mon + 1) : 1;
-    int d = lt ? lt->tm_mday : 1;
+    int y = 2026, m = 1, d = 1;
+#if defined(__vita__)
+    SceDateTime dt;
+    if (sceRtcGetCurrentClockLocalTime(&dt) >= 0) {
+        y = dt.year; m = dt.month; d = dt.day;
+    } else
+#endif
+    {
+        std::time_t now = std::time(nullptr);
+        if (std::tm* lt = std::localtime(&now)) {
+            y = lt->tm_year + 1900; m = lt->tm_mon + 1; d = lt->tm_mday;
+        }
+    }
     uint32_t dateNum = static_cast<uint32_t>(y * 10000 + m * 100 + d);
     return deriveSeed(dateNum, levelIndex + 1, static_cast<int>(0x9e3779b9u));
 }

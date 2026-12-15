@@ -7,6 +7,12 @@ namespace GameSceneMod {
 
 namespace {
 
+float s_hudAnimMs = 0.0f;
+
+inline bool hitRect(float px, float py, float cx, float cy, float w, float h) {
+    return px >= cx - w * 0.5f && px <= cx + w * 0.5f && py >= cy - h * 0.5f && py <= cy + h * 0.5f;
+}
+
 bool isAdjacentToVisited(int x, int y) {
     const auto& r = g_game.floor.rooms[y][x];
     if (!r.exists) return false;
@@ -45,12 +51,11 @@ void drawMinimap(float ox, float oy) {
 void buyShopItem(int idx) {
     if (!g_game.currentRoom || idx < 0 || idx >= static_cast<int>(g_game.currentRoom->shopStock.size())) return;
     auto& entry = g_game.currentRoom->shopStock[idx];
-    if (entry.sold) { g_audio.playSfx(SfxId::Hit); return; }
+    if (entry.sold) return;
     int bIdx = (g_game.shopBuyerActorIdx >= 0 && g_game.shopBuyerActorIdx < static_cast<int>(g_game.localPlayers.size()))
                  ? g_game.shopBuyerActorIdx : 0;
     auto& buyer = g_game.localPlayers[bIdx];
     if (buyer.state.shards < entry.price) {
-        g_audio.playSfx(SfxId::Hit);
         showToast("Not enough shards!", 0xff5d8f);
         return;
     }
@@ -62,7 +67,7 @@ void buyShopItem(int idx) {
     g_audio.playSfx(SfxId::MerchantBuy);
     InventoryItem rep = Inventory::addItemToSlots(buyer.state.inventory, buyer.state.activeSlot, ni);
     if (rep.valid) {
-        char uid[40]; std::snprintf(uid, sizeof(uid), "drop_%d", g_game.projSeq++);
+        const std::string uid = makeUid("drop");
         spawnRoomLoot(uid, LootSpawnState::Kind::Item, buyer.state.x, buyer.state.y + 10.0f, rep.id, 1, rep.uses, true);
     }
     if (g_net.mode != Net::Mode::Solo) {
@@ -72,6 +77,7 @@ void buyShopItem(int idx) {
         ev.set("kind", "buy"); ev.set("uses", idx);
         g_net.broadcastInteract(ev);
     }
+    showToast("Bought " + ni.name + "!", 0x66ffd9);
     if (g_game.isTutorial && g_game.currentRoom->isTutorialRoom && entry.itemId == "starstring_bow") {
         g_game.currentRoom->doorsLocked = false;
         g_game.currentRoom->cleared = true;
@@ -88,7 +94,7 @@ void addChatMessage(const std::string& sender, const std::string& text) {
     std::string disp = sender.substr(0, 10) + ": " + filtered;
     g_game.chatHistory.push_back(disp);
     if (g_game.chatHistory.size() > 30) g_game.chatHistory.erase(g_game.chatHistory.begin());
-    g_game.chatBubbles.push_back({ disp, 10000.0f });
+    g_game.chatBubbles.push_back({ disp, 10450.0f });
     while (g_game.chatBubbles.size() > 5) g_game.chatBubbles.erase(g_game.chatBubbles.begin());
     if (g_game.chatVkb.isVisible()) g_game.chatVkb.setLogLines(g_game.chatHistory);
 }
@@ -111,6 +117,7 @@ void openTeamChat() {
 }
 
 void updateHudAndOverlays(float dt) {
+    s_hudAnimMs += dt;
     for (int i = static_cast<int>(g_game.chatBubbles.size()) - 1; i >= 0; --i) {
         g_game.chatBubbles[i].remainingMs -= dt;
         if (g_game.chatBubbles[i].remainingMs <= 0.0f) g_game.chatBubbles.erase(g_game.chatBubbles.begin() + i);
@@ -122,6 +129,8 @@ void updateHudAndOverlays(float dt) {
     }
 
     const auto& m = g_input.menu();
+    float vw = static_cast<float>(g_gfx.viewWidth());
+    float cx = vw * 0.5f;
 
     // Open team chat in online co-op
     if (g_net.mode != Net::Mode::Solo && !g_localCoopActive && !g_game.mapOpen && !g_game.shopOpen && !g_game.pauseOpen && m.openChat) {
@@ -135,6 +144,7 @@ void updateHudAndOverlays(float dt) {
         int btnCount = g_game.isTutorial ? 4 : 3;
         bool isOnline = (g_net.mode != Net::Mode::Solo && !g_localCoopActive);
         int focusCount = btnCount + (isOnline && g_save.settings().chatMessages ? 1 : 0);
+        float menuX = isOnline ? (cx - 78.0f) : cx;
         auto runPauseBtn = [&](int idx) {
             if (idx == btnCount) { openTeamChat(); return; }
             int mapped = idx;
@@ -164,14 +174,41 @@ void updateHudAndOverlays(float dt) {
             }
         };
 
+        if (m.pointerValid) {
+            float startY = g_game.isTutorial ? 106.0f : 120.0f;
+            for (int i = 0; i < btnCount; ++i) {
+                float by = startY + i * 24.0f;
+                if (hitRect(m.pointerX, m.pointerY, menuX, by, isOnline ? 120.0f : 128.0f, 20.0f)) {
+                    g_game.pauseFocusIdx = i;
+                    if (m.pointerClick) { runPauseBtn(i); return; }
+                }
+            }
+            if (focusCount > btnCount && hitRect(m.pointerX, m.pointerY, cx + 82.0f, 192.0f, 120.0f, 20.0f)) {
+                g_game.pauseFocusIdx = btnCount;
+                if (m.pointerClick) { runPauseBtn(btnCount); return; }
+            }
+        }
         if (m.back) { g_game.pauseOpen = false; return; }
         if (m.nav == NavDir::Up) { g_audio.playSfx(SfxId::Swing); g_game.pauseFocusIdx = (g_game.pauseFocusIdx - 1 + focusCount) % focusCount; }
         else if (m.nav == NavDir::Down) { g_audio.playSfx(SfxId::Swing); g_game.pauseFocusIdx = (g_game.pauseFocusIdx + 1) % focusCount; }
-        if (m.select) runPauseBtn(g_game.pauseFocusIdx);
+        if (m.select && !m.pointerClick) runPauseBtn(g_game.pauseFocusIdx);
         return;
     }
 
     if (g_game.shopOpen && g_game.currentRoom) {
+        if (m.pointerValid) {
+            for (int i = 0; i < 3; ++i) {
+                float cardX = (cx - 108.0f) + i * 108.0f;
+                if (hitRect(m.pointerX, m.pointerY, cardX, 134.0f, 102.0f, 130.0f)) {
+                    g_game.shopFocusIdx = i;
+                    if (m.pointerClick) { buyShopItem(i); return; }
+                }
+            }
+            if (hitRect(m.pointerX, m.pointerY, cx, 222.0f, 64.0f, 16.0f)) {
+                g_game.shopFocusIdx = 3;
+                if (m.pointerClick) { g_game.shopOpen = false; g_audio.playSfx(SfxId::Hit); return; }
+            }
+        }
         if (m.back) { g_game.shopOpen = false; g_audio.playSfx(SfxId::Hit); return; }
         if (m.nav == NavDir::Left) { g_audio.playSfx(SfxId::Swing); g_game.shopFocusIdx = (g_game.shopFocusIdx + 3) % 4; }
         else if (m.nav == NavDir::Right) { g_audio.playSfx(SfxId::Swing); g_game.shopFocusIdx = (g_game.shopFocusIdx + 1) % 4; }
@@ -179,7 +216,7 @@ void updateHudAndOverlays(float dt) {
             g_audio.playSfx(SfxId::Swing);
             g_game.shopFocusIdx = (g_game.shopFocusIdx == 3) ? 1 : 3;
         }
-        if (m.select) {
+        if (m.select && !m.pointerClick) {
             if (g_game.shopFocusIdx == 3) { g_game.shopOpen = false; g_audio.playSfx(SfxId::Hit); }
             else buyShopItem(g_game.shopFocusIdx);
         }
@@ -187,10 +224,17 @@ void updateHudAndOverlays(float dt) {
     }
 
     if (g_game.mapOpen) {
-        if (m.back) {
+        if (m.back || (m.pointerValid && m.pointerClick)) {
             g_game.mapOpen = false;
         }
         return;
+    }
+
+    // Spectate bar pointer buttons
+    if (!g_localCoopActive && g_net.mode != Net::Mode::Solo && g_game.curPlayer().downed &&
+        m.pointerValid && m.pointerClick && g_game.remotePlayers.size() > 1) {
+        if (hitRect(m.pointerX, m.pointerY, cx - 78.0f, 250.0f, 22.0f, 16.0f)) { g_audio.playSfx(SfxId::Swing); cycleSpectateTarget(-1); }
+        else if (hitRect(m.pointerX, m.pointerY, cx + 78.0f, 250.0f, 22.0f, 16.0f)) { g_audio.playSfx(SfxId::Swing); cycleSpectateTarget(1); }
     }
 }
 
@@ -207,7 +251,9 @@ void renderHudAndOverlays() {
     if (hasBoss) {
         const auto* bd = Data::findBoss(boss->defId);
         g_gfx.drawSpriteSized(Assets::TexId::ui_panel, cx, 18.0f, 176.0f, 18.0f);
-        g_gfx.drawText(cx, 12.0f, bd ? bd->name : "BOSS", 8.0f, 0xf49ac1, 0.5f, 0.5f);
+        std::string bossName = bd ? bd->name : "BOSS";
+        std::transform(bossName.begin(), bossName.end(), bossName.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+        g_gfx.drawText(cx, 12.0f, bossName, 8.0f, 0xf49ac1, 0.5f, 0.5f);
         float pct = std::max(0.0f, std::min(1.0f, boss->hp / std::max(1.0f, boss->maxHp)));
         g_gfx.fillRect(cx - 84.0f, 19.0f, 168.0f, 5.0f, 0x100d24);
         g_gfx.fillRect(cx - 83.0f, 20.0f, 166.0f * pct, 3.0f, bd ? bd->accentColor : 0xf49ac1u);
@@ -269,10 +315,22 @@ void renderHudAndOverlays() {
 
             if (!ps.downed && !lp.promptText.empty() && g_save.settings().showControlHints) {
                 float py = (i < 2) ? (ay + 62.0f) : (ay - 6.0f);
-                g_gfx.fillRect(ax + 3.0f, py - 4.5f, 96.0f, 9.0f, 0x100d24, 0.88f);
-                g_gfx.strokeRect(ax + 3.0f, py - 4.5f, 96.0f, 9.0f, 1.0f, 0x5d4e9e);
-                g_gfx.drawSpriteKey(InputManager::iconForAction(lp.scheme, GameAction::Interact), ax + 12.0f, py, 0, 0.55f, 0.55f);
-                g_gfx.drawText(ax + 20.0f, py, lp.promptText, 4.5f, 0xffe066, 0.0f, 0.5f, 76.0f);
+                static const std::string PROHIBITED_TAG = "[PROHIBITED] ";
+                const bool prohibited = lp.promptText.compare(0, PROHIBITED_TAG.size(), PROHIBITED_TAG) == 0;
+                std::string label = prohibited ? lp.promptText.substr(PROHIBITED_TAG.size()) : lp.promptText;
+                if (label.size() > 24) label = label.substr(0, 23) + ".";
+                const char* iconKey = prohibited ? "icon_prohibited" : InputManager::iconForAction(lp.scheme, GameAction::Interact);
+                const float iconScale = prohibited ? 0.5f : 0.55f;
+                const float iconW = 11.0f * iconScale, gap = 2.0f;
+                float tw = 0.0f, th = 0.0f;
+                g_gfx.measureText(label, 4.5f, 1000.0f, tw, th);
+                const float totalW = iconW + gap + tw;
+                const float leftX = std::round(ax + 51.0f - totalW * 0.5f);
+                const float bgW = std::max(28.0f, totalW + 6.0f);
+                g_gfx.fillRect(ax + 51.0f - bgW * 0.5f, py - 4.5f, bgW, 9.0f, 0x100d24, 0.88f);
+                g_gfx.strokeRect(ax + 51.0f - bgW * 0.5f, py - 4.5f, bgW, 9.0f, 1.0f, 0x5d4e9e);
+                g_gfx.drawSpriteKey(iconKey, std::round(leftX + iconW * 0.5f), py, 0, iconScale, iconScale);
+                g_gfx.drawText(std::round(leftX + iconW + gap), py, label, 4.5f, prohibited ? 0xff5d8fu : 0xffe066u, 0.0f, 0.5f, 1000.0f);
             }
         }
 
@@ -308,15 +366,17 @@ void renderHudAndOverlays() {
         const auto& actItem = ps.inventory[ps.activeSlot];
         std::string selLbl = "Empty Hand";
         uint32_t selCol = 0xffffff;
+        float selAlpha = 1.0f;
         if (actItem.valid) {
             char ib[64];
             std::snprintf(ib, sizeof(ib), "%s (%d/%d)", actItem.name.c_str(), actItem.uses, actItem.maxUses);
             selLbl = ib;
-            selCol = Data::rarityColor(actItem.rarity);
+            selCol = Data::rarityDisplayColor(actItem.rarity, s_hudAnimMs);
+            selAlpha = Data::rarityDisplayAlpha(actItem.rarity, s_hudAnimMs);
         }
         float lw = 0, lh = 0;
         g_gfx.measureText(selLbl, 6.0f, 76.0f, lw, lh);
-        g_gfx.drawText(leftX, 138.0f, selLbl, 6.0f, selCol, 0.5f, 0.0f, 76.0f);
+        g_gfx.drawText(leftX, 138.0f, selLbl, 6.0f, selCol, 0.5f, 0.0f, 76.0f, selAlpha);
         if (actItem.valid) {
             g_gfx.drawText(leftX, 138.0f + lh + 3.0f, actItem.description, 6.0f, 0xb8a1ff, 0.5f, 0.0f, 76.0f);
         }
@@ -380,7 +440,7 @@ void renderHudAndOverlays() {
         }
 
         if (g_save.settings().speedrunCounter) {
-            uint32_t tot = static_cast<uint32_t>(g_game.elapsedMs);
+            uint32_t tot = static_cast<uint32_t>(g_game.runElapsedMs);
             uint32_t mins = tot / 60000;
             uint32_t secs = (tot % 60000) / 1000;
             uint32_t ms = tot % 1000;
@@ -391,23 +451,31 @@ void renderHudAndOverlays() {
 
         // Bottom prompt pill
         if (!actor.promptText.empty() && !ps.downed && g_save.settings().showControlHints) {
-            g_gfx.fillRect(cx - 58.0f, 247.0f, 116.0f, 14.0f, 0x100d24, 0.85f);
-            g_gfx.drawSpriteKey(InputManager::iconForAction(actor.scheme, GameAction::Interact), cx - 44.0f, 254.0f, 0, 0.95f, 0.95f);
-            g_gfx.drawText(cx - 32.0f, 254.0f, actor.promptText, 8.0f, 0xffffff, 0.0f, 0.5f);
+            const float iconW = 11.0f * 0.95f, gap = 4.0f;
+            float tw = 0.0f, th = 0.0f;
+            g_gfx.measureText(actor.promptText, 8.0f, 1000.0f, tw, th);
+            const float totalW = iconW + gap + tw;
+            const float leftX = std::round(cx - totalW * 0.5f);
+            const float bgW = totalW + 12.0f, bgH = std::max(14.0f, th + 6.0f);
+            g_gfx.fillRect(cx - bgW * 0.5f, 254.0f - bgH * 0.5f, bgW, bgH, 0x100d24, 0.85f);
+            g_gfx.drawSpriteKey(InputManager::iconForAction(actor.scheme, GameAction::Interact), std::round(leftX + iconW * 0.5f), 254.0f, 0, 0.95f, 0.95f);
+            g_gfx.drawText(std::round(leftX + iconW + gap), 254.0f, actor.promptText, 8.0f, 0xffffff, 0.0f, 0.5f, 1000.0f);
         }
     }
 
     // Toast
     if (g_game.toastMs > 0.0f && !g_game.toastMsg.empty() && !g_save.settings().hideEnvironmentText) {
-        float ty = g_localCoopActive ? (hasBoss ? 82.0f : 60.0f) : (hasBoss ? 34.0f : 12.0f);
-        g_gfx.drawOutlinedText(cx, ty, g_game.toastMsg, 8.0f, g_game.toastColor, 0x000000, 0.5f, 0.0f, 240.0f);
+        float ty = g_localCoopActive ? (hasBoss ? 82.0f : 60.0f) : (hasBoss ? 31.0f : 12.0f);
+        g_gfx.drawOutlinedText(cx, ty, g_game.toastMsg, 8.0f, g_game.toastColor, 0x000000, 0.5f, 0.0f, 220.0f);
     }
 
     // Chat bubbles
     if (g_save.settings().chatMessages && !g_game.chatBubbles.empty()) {
         float by = 244.0f;
         for (int i = static_cast<int>(g_game.chatBubbles.size()) - 1; i >= 0; --i) {
-            g_gfx.drawText(vw - 6.0f, by, g_game.chatBubbles[i].text, 6.0f, 0xffffff, 1.0f, 1.0f, 148.0f);
+            // Held 10 s, then a 450 ms fade-out
+            float ba = std::min(1.0f, g_game.chatBubbles[i].remainingMs / 450.0f);
+            g_gfx.drawText(vw - 6.0f, by, g_game.chatBubbles[i].text, 6.0f, 0xffffff, 1.0f, 1.0f, 148.0f, ba);
             by -= 11.0f;
         }
     }
@@ -439,7 +507,9 @@ void renderHudAndOverlays() {
         } else {
             const auto& biome = Data::BIOMES[std::min(g_game.levelIndex, Data::BIOME_COUNT - 1)];
             const auto& mod = Data::modifierDef(g_game.floor.modifier);
-            char tb[64]; std::snprintf(tb, sizeof(tb), "FLOOR %d: %s", biome.level, biome.name);
+            std::string biomeName = biome.name;
+            std::transform(biomeName.begin(), biomeName.end(), biomeName.begin(), [](unsigned char ch) { return static_cast<char>(std::toupper(ch)); });
+            char tb[96]; std::snprintf(tb, sizeof(tb), "FLOOR %d: %s", biome.level, biomeName.c_str());
             g_gfx.drawText(cx, 50.0f, tb, 8.0f, 0xf49ac1, 0.5f, 0.5f, 240.0f);
             g_gfx.drawText(cx, 64.0f, std::string(mod.name) + " - " + mod.description, 8.0f, 0x66ffd9, 0.5f, 0.5f, 236.0f);
         }
@@ -490,7 +560,8 @@ void renderHudAndOverlays() {
             else if (const auto* c = Data::findConsumable(st.itemId)) { nm = c->name; desc = c->description; rar = c->rarity; }
             else if (const auto* a = Data::findArtifact(st.itemId)) { nm = a->name; desc = a->description; rar = a->rarity; }
 
-            g_gfx.drawText(cardX, cardY - 26.0f, nm, 8.0f, Data::rarityColor(rar), 0.5f, 0.0f, 92.0f);
+            g_gfx.drawText(cardX, cardY - 26.0f, nm, 8.0f, Data::rarityDisplayColor(rar, s_hudAnimMs), 0.5f, 0.0f, 92.0f,
+                           Data::rarityDisplayAlpha(rar, s_hudAnimMs));
             g_gfx.drawText(cardX, cardY + 4.0f, desc, 8.0f, 0xb8a1ff, 0.5f, 0.0f, 92.0f);
             char pb[24];
             if (st.sold) std::snprintf(pb, sizeof(pb), "SOLD");

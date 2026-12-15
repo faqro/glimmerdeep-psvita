@@ -13,13 +13,16 @@ float dist2(float x0, float y0, float x1, float y1) {
     return std::hypot(x1 - x0, y1 - y0);
 }
 
-float distToSeg(float px, float py, float x0, float y0, float x1, float y1) {
-    float dx = x1 - x0, dy = y1 - y0, l2 = dx * dx + dy * dy;
-    float t = (l2 > 0.0f) ? std::max(0.0f, std::min(1.0f, ((px - x0) * dx + (py - y0) * dy) / l2)) : 0.0f;
-    return std::hypot(px - (x0 + t * dx), py - (y0 + t * dy));
-}
-
 } // namespace
+
+void triggerStarseed(LocalPlayerActor& actor) {
+    int idx = Inventory::hasArtifact(actor.state.inventory, "starseed");
+    if (idx == -1) return;
+    actor.state.hp = std::min(actor.state.maxHp, actor.state.hp + 1);
+    Inventory::consumeUse(actor.state.inventory, idx, 1);
+    g_audio.playSfx(SfxId::Heal);
+    showToast("Starseed healed +1 HP!", 0x66ffd9);
+}
 
 int countClearedLevel7Chambers() {
     int count = 0;
@@ -190,10 +193,15 @@ void killEnemy(ActiveEnemy& enemy) {
 
     if (enemy.isBoss) {
         if (enemy.defId == "nyarlathotep") {
-            for (auto& m : g_game.enemies) if (&m != &enemy) m.alive = false;
+            for (auto& m : g_game.enemies) {
+                if (&m == &enemy || !m.alive) continue;
+                spawnParticles(m.x, m.y, 0xff8c1a, 5);
+                m.alive = false;
+            }
+            g_save.nyarFought = std::max(1, g_save.nyarFought);
             g_save.nyarBeaten++;
             g_save.save();
-            showToast("A vessel shatters... and yet I am still behind your eyes.", 0xffe066);
+            showToast("A vessel shatters... and yet, " + g_game.curPlayer().name + ", I am still behind your eyes.", 0xffe066);
         }
         clearBossFxState();
         g_game.currentRoom->bossDefeated = true;
@@ -204,35 +212,27 @@ void killEnemy(ActiveEnemy& enemy) {
         g_audio.stopBossLaughLoop();
         g_audio.setMusicTrack((g_game.levelIndex == 6) ? MusicTrack::DarkCave : MusicTrack::Normal);
 
-        char u1[32], u2[32];
-        std::snprintf(u1, sizeof(u1), "boss_sh_%d", g_game.projSeq++);
-        std::snprintf(u2, sizeof(u2), "boss_itm_%d", g_game.projSeq++);
+        const std::string u1 = makeUid("boss_sh"), u2 = makeUid("boss_itm");
         spawnRoomLoot(u1, LootSpawnState::Kind::Shard, ex - 16.0f, ey, "", 12);
         SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) + 55u);
         spawnRoomLoot(u2, LootSpawnState::Kind::Item, ex + 16.0f, ey, Inventory::rollRandomItemId(rng));
 
-        for (auto& lp : g_game.localPlayers) {
-            int sidx = Inventory::hasArtifact(lp.state.inventory, "starseed");
-            if (sidx != -1) {
-                lp.state.hp = std::min(lp.state.maxHp, lp.state.hp + 1);
-                Inventory::consumeUse(lp.state.inventory, sidx, 1);
-                g_audio.playSfx(SfxId::Heal);
-            }
-        }
+        for (auto& lp : g_game.localPlayers) triggerStarseed(lp);
         reviveLongestDownedOnBossDefeat();
         return;
     }
 
     const auto* ed = Data::findEnemy(enemy.defId);
     int bonus = (g_game.floor.modifier == LevelModifierId::GreedyShadows) ? 1 : 0;
-    char su[32]; std::snprintf(su, sizeof(su), "sh_%d", g_game.projSeq++);
+    const std::string su = makeUid("sh");
     spawnRoomLoot(su, LootSpawnState::Kind::Shard, ex, ey, "", (ed ? ed->shardDrop : 2) + bonus);
     if ((std::rand() % 100) < 18) {
-        char hu[32]; std::snprintf(hu, sizeof(hu), "ht_%d", g_game.projSeq++);
+        const std::string hu = makeUid("ht");
         spawnRoomLoot(hu, LootSpawnState::Kind::Heart, ex + 8.0f, ey);
     }
     if (enemy.isElite) {
-        char eu[32]; std::snprintf(eu, sizeof(eu), "el_%d", g_game.projSeq++);
+        for (auto& lp : g_game.localPlayers) triggerStarseed(lp);
+        const std::string eu = makeUid("el");
         SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) + 33u);
         spawnRoomLoot(eu, LootSpawnState::Kind::Item, ex - 10.0f, ey, Inventory::rollRandomItemId(rng));
     }
@@ -335,14 +335,14 @@ void startNyarlathotepSummon(bool broadcast) {
     if (!g_game.nyarSummonPending || g_game.nyarSummoning) return;
     g_game.nyarSummonPending = false;
     g_game.nyarSummoning = true;
-    g_game.nyarSummonTimerMs = 1600.0f;
+    g_game.nyarSummonTimerMs = 1400.0f;
+    g_game.nyarSpawnFxPending = true;
     g_game.currentRoom->doorsLocked = true;
-    g_audio.playSfx(SfxId::BossAwaken);
-    triggerCameraShake(900.0f, 1.5f);
+    g_audio.playSfx(SfxId::BossSpawn);
+    triggerCameraShake(1100.0f, phaserShake(0.01f));
     buildNyarDialogue(g_save.nyarFought, g_save.nyarBeaten);
     g_save.nyarFought++;
     g_save.save();
-    showToast("The threshold trembles...", 0xff47b6);
     if (broadcast && g_net.mode != Net::Mode::Solo) {
         Net::Json ev = Net::Json::object();
         ev.set("peerId", g_game.curPlayer().id);
@@ -353,16 +353,18 @@ void startNyarlathotepSummon(bool broadcast) {
 }
 
 bool hitNyarlathotepArm(float x, float y, float radius, float dmg) {
-    if (g_game.nyarArmState == 0) return false;
+    if (g_game.nyarArmState != 1 && g_game.nyarArmState != 2) return false;
     for (auto& e : g_game.enemies) {
         if (!e.alive || e.defId != "nyarlathotep") continue;
         float tipX = e.x + std::cos(g_game.nyarArmAngle) * g_game.nyarArmLength;
         float tipY = e.y + std::sin(g_game.nyarArmAngle) * g_game.nyarArmLength;
-        if (distToSeg(x, y, e.x, e.y, tipX, tipY) <= radius + 8.0f) {
+        float midX = e.x + std::cos(g_game.nyarArmAngle) * (g_game.nyarArmLength * 0.65f);
+        float midY = e.y + std::sin(g_game.nyarArmAngle) * (g_game.nyarArmLength * 0.65f);
+        if (dist2(x, y, tipX, tipY) <= radius + 12.0f || dist2(x, y, midX, midY) <= radius + 10.0f) {
             damageEnemy(e, dmg);
-            if (g_game.nyarArmState == 1 || g_game.nyarArmState == 2) {
+            if (g_game.nyarArmState == 1) {
                 g_game.nyarArmState = 3;
-                g_game.nyarGrabbedMs = 0.0f;
+                spawnParticles(tipX, tipY, 0xff8c1a, 8);
             }
             return true;
         }
@@ -477,6 +479,18 @@ void applyNetBossFx(const Net::Json& fx) {
         g_game.nyarBeamAngle = static_cast<float>(n.get("ba").asNumber(0.0));
         g_game.nyarBeamEndX = static_cast<float>(n.get("ex").asNumber(0.0));
         g_game.nyarBeamEndY = static_cast<float>(n.get("ey").asNumber(0.0));
+    }
+    for (const auto& s : fx.get("sp").items()) {
+        float x = static_cast<float>(s.at(0).asNumber(0.0));
+        float y = static_cast<float>(s.at(1).asNumber(0.0));
+        bool fromEnemy = s.at(2).asInt(0) != 0;
+        bool known = false;
+        for (const auto& k : g_game.slimeSplatters) {
+            if (k.fromEnemy == fromEnemy && std::fabs(k.x - x) < 4.0f && std::fabs(k.y - y) < 4.0f) { known = true; break; }
+        }
+        if (known) continue;
+        spawnSlimeSplatter(x, y, fromEnemy);
+        g_game.slimeSplatters.back().lifeMs = static_cast<float>(s.at(3).asNumber(0.0));
     }
 }
 
@@ -632,7 +646,7 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
         float ex = e.x + cosA * 320.0f, ey = e.y + sinA * 320.0f;
         for (float d = 16.0f; d <= 320.0f; d += 4.0f) {
             float rx = e.x + cosA * d, ry = e.y + sinA * d;
-            if (isPointSolid(rx, ry, false)) { ex = rx; ey = ry; break; }
+            if (isWallSolid(rx, ry)) { ex = rx; ey = ry; break; }
             if (g_game.nyarBeamHitCdMs <= 0.0f) {
                 bool hit = false;
                 for (auto& lp : g_game.localPlayers) {
@@ -667,15 +681,26 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
         g_game.nyarSpawnTimerMs = (e.phase == 2) ? 7200.0f : 9600.0f;
         if (countMinions(false) < 6) {
             int count = (e.phase == 2) ? 3 : 2;
-            triggerCameraShake(120.0f, 0.9f);
+            triggerCameraShake(120.0f, phaserShake(0.006f));
             for (int i = 0; i < count; ++i) {
                 float sa = angle + (static_cast<float>(i) - 0.5f) * 1.1f;
                 float sx = clampf(e.x + std::cos(sa) * 34.0f, 28.0f, static_cast<float>(g_game.roomWidthPx) - 28.0f);
                 float sy = clampf(e.y + std::sin(sa) * 34.0f, 28.0f, static_cast<float>(g_game.roomHeightPx) - 28.0f);
-                char uid[32]; std::snprintf(uid, sizeof(uid), "nyar_sp_%d", g_game.projSeq++);
-                spawnBossAdd(uid, "eldritch_spawn", sx, sy);
-                spawnParticles(sx, sy, 0x7e22ce, 8);
-                spawnParticles(sx, sy, 0xff8c1a, 4);
+                const std::string uid = makeUid("nyar_sp");
+                const float fromX = e.x, fromY = e.y;
+                // A dark chunk tears off the body and flies out; the spawn only appears on arrival
+                fxSpawn(0.0f, 240.0f, 1, [=](float t) {
+                    float p = easeQuadOut(fxProg(t, 0.0f, 240.0f));
+                    float cx = fxLerp(fromX, sx, p), cy = fxLerp(fromY, sy, p);
+                    float r = 6.0f * fxLerp(1.0f, 0.7f, p);
+                    g_gfx.fillCircle(cx, cy, r, 0x05030a, 0.95f);
+                    g_gfx.strokeCircle(cx, cy, r, 1.5f, 0x7e22ce, 0.9f);
+                }, [=]() {
+                    if (!g_game.currentRoom || g_game.currentRoom->type != RoomType::Boss) return;
+                    spawnBossAdd(uid.c_str(), "eldritch_spawn", sx, sy);
+                    spawnParticles(sx, sy, 0x7e22ce, 8);
+                    spawnParticles(sx, sy, 0xff8c1a, 4);
+                }, false);
             }
         }
     }
@@ -721,9 +746,21 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
                 if (!isPointSolid(cx, cy, false)) { tx = cx; ty = cy; break; }
             }
             std::string iid = (i == 0 && forceHeartdew) ? std::string("heartdew_potion") : Inventory::rollBossCombatItemId(rng);
-            char uid[40]; std::snprintf(uid, sizeof(uid), "nyr_%d", g_game.projSeq++);
-            spawnParticles(tx, ty, 0x6ef3ff, 5);
-            spawnRoomLoot(uid, LootSpawnState::Kind::Item, tx, ty, iid);
+            const std::string uid = makeUid("nyr");
+            std::string uidS = uid;
+            const std::string tex = (Assets::findTexId(("item_" + iid).c_str()) != Assets::TexId::COUNT) ? "item_" + iid : std::string("item_shard");
+            fxSpawn(0.0f, 360.0f, 0, [=](float) {
+                g_gfx.fillEllipse(tx, ty + 4.0f, 5.0f, 2.0f, 0x05030a, 0.7f);
+            }, nullptr, false);
+            fxSpawn(0.0f, 360.0f, 1, [=](float t) {
+                float p = easeQuadIn(fxProg(t, 0.0f, 360.0f));
+                g_gfx.drawSpriteKey(tex.c_str(), tx, fxLerp(ty - 54.0f, ty, p), 0);
+            }, [uidS, tx, ty, iid]() {
+                const RoomData* r = g_game.currentRoom;
+                if (!r || r->type != RoomType::Boss || r->bossDefeated) return;
+                spawnParticles(tx, ty, 0x6ef3ff, 5);
+                spawnRoomLoot(uidS, LootSpawnState::Kind::Item, tx, ty, iid);
+            }, false);
             ++floorItems;
         }
     }
@@ -735,7 +772,7 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
 void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowFactor) {
     const auto* bd = Data::findBoss(e.defId);
     uint32_t accent = bd ? bd->accentColor : 0xf49ac1;
-    if (e.hp < e.maxHp * 0.5f && e.phase == 1) {
+    if (e.hp < e.maxHp * 0.5f && e.phase == 1 && e.defId != "nyarlathotep") {
         e.phase = 2;
         spawnParticles(e.x, e.y, accent, 14);
     }
@@ -802,8 +839,8 @@ void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowF
             if (step % 3 == 0 && countMinions(true) < 3) {
                 float sx = clampf(e.x + ((std::rand() % 2) ? -26.0f : 26.0f), 28.0f, 148.0f);
                 float sy = clampf(e.y + ((std::rand() % 2) ? -20.0f : 20.0f), 28.0f, 148.0f);
-                char uid[32]; std::snprintf(uid, sizeof(uid), "badd_%d", g_game.projSeq++);
-                spawnBossAdd(uid, "mycelium_mite", sx, sy);
+                const std::string uid = makeUid("badd");
+                spawnBossAdd(uid.c_str(), "mycelium_mite", sx, sy);
                 spawnParticles(sx, sy, accent, 8);
             } else {
                 int bolts = (e.phase == 2) ? 12 : 8;
@@ -825,8 +862,8 @@ void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowF
                     float sa = angle + (i == 0 ? -0.6f : 0.6f);
                     float sx = clampf(e.x + std::cos(sa) * 22.0f, 26.0f, static_cast<float>(g_game.roomWidthPx) - 26.0f);
                     float sy = clampf(e.y + std::sin(sa) * 22.0f, 26.0f, static_cast<float>(g_game.roomHeightPx) - 26.0f);
-                    char uid[32]; std::snprintf(uid, sizeof(uid), "sladd_%d", g_game.projSeq++);
-                    spawnBossAdd(uid, "ooze_ling", sx, sy);
+                    const std::string uid = makeUid("sladd");
+                    spawnBossAdd(uid.c_str(), "ooze_ling", sx, sy);
                     spawnParticles(sx, sy, accent, 6);
                 }
             } else {
@@ -857,7 +894,7 @@ void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowF
             float ex = e.x + cosA * 220.0f, ey = e.y + sinA * 220.0f;
             for (float d = 10.0f; d <= 220.0f; d += 3.0f) {
                 float rx = e.x + cosA * d, ry = e.y + sinA * d;
-                if (isPointSolid(rx, ry, false)) { ex = rx; ey = ry; break; }
+                if (isWallSolid(rx, ry)) { ex = rx; ey = ry; break; }
                 if (g_game.witchLaserHitCdMs <= 0.0f) {
                     bool hit = false;
                     for (auto& lp : g_game.localPlayers) {
@@ -983,8 +1020,8 @@ void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowF
                 } else if (countMinions(false) < 2) {
                     float sx = clampf(e.x + ((std::rand() % 2) ? -24.0f : 24.0f), 28.0f, 148.0f);
                     float sy = clampf(e.y + ((std::rand() % 2) ? -20.0f : 20.0f), 28.0f, 148.0f);
-                    char uid[32]; std::snprintf(uid, sizeof(uid), "badd_%d", g_game.projSeq++);
-                    spawnBossAdd(uid, "shadow_mote", sx, sy);
+                    const std::string uid = makeUid("badd");
+                    spawnBossAdd(uid.c_str(), "shadow_mote", sx, sy);
                     spawnParticles(sx, sy, accent, 8);
                 } else {
                     g_game.everheartPulses.push_back({ e.x, e.y, 14.0f, 96.0f, false });
@@ -1290,19 +1327,74 @@ void updateEnemies(float dt) {
     float sec = dt / 1000.0f;
     bool auth = isRoomAuthority();
 
+    if (g_game.nyarSpawnFxPending && !g_game.nyarSummoning) {
+        g_game.nyarSpawnFxPending = false;
+        for (const auto& e : g_game.enemies) {
+            if (!e.alive || e.defId != "nyarlathotep") continue;
+            spawnParticles(e.x, e.y, 0xff8c1a, 24);
+            spawnParticles(e.x, e.y, 0x7e22ce, 20);
+            triggerCameraShake(450.0f, phaserShake(0.018f));
+            g_audio.playSfx(SfxId::Explosion);
+            break;
+        }
+    }
+
+    if (g_game.nyarSummoning) {
+        static float ritualAccumMs = 0.0f;
+        ritualAccumMs += dt;
+        while (ritualAccumMs >= 50.0f) {
+            ritualAccumMs -= 50.0f;
+            const float cx = std::round(g_game.roomWidthPx / 2.0f), cy = std::round(g_game.roomHeightPx / 2.0f);
+            spawnParticles(cx + static_cast<float>(std::rand() % 49 - 24), cy + static_cast<float>(std::rand() % 49 - 24), 0x7e22ce, 1);
+        }
+    }
+
     bool buzzing = false;
     for (const auto& e : g_game.enemies) if (e.alive && isBuzzingEnemy(e)) { buzzing = true; break; }
     g_audio.setCicadaActive(buzzing);
 
     if (!auth) {
+        if (g_game.followerBossHitCdMs > 0.0f) g_game.followerBossHitCdMs -= dt;
         if (g_game.netBossFxActive) {
             g_game.netBossFxAgeMs += dt;
-            if (g_game.followerBossHitCdMs > 0.0f) g_game.followerBossHitCdMs -= dt;
+            if (g_game.netBossFxAgeMs > 500.0f) clearBossFxState(); // the simulator stopped reporting: the attack is over
         }
         for (auto& e : g_game.enemies) {
             if (!e.alive) continue;
             e.hitFlashMs = std::max(0.0f, e.hitFlashMs - dt);
             e.lastLocalHitAgoMs += dt;
+            // Followers do not run the AI, so the synced status timers tick down here and drive their particles
+            if (e.burningMs > 0.0f) {
+                e.burningMs = std::max(0.0f, e.burningMs - dt);
+                e.burnFxMs += dt;
+                if (e.burnFxMs >= 85.0f) { e.burnFxMs = 0.0f; spawnFireParticles(e.x, e.y, 2); }
+            } else {
+                e.burnFxMs = 0.0f;
+            }
+            if (e.frozenMs > 0.0f) {
+                e.frozenMs = std::max(0.0f, e.frozenMs - dt);
+                if (e.frozenMs <= 0.0f) { e.iceHits = 0; spawnParticles(e.x, e.y, 0xbae6fd, 8); }
+            }
+            if (e.bubbledMs > 0.0f) {
+                e.bubbledMs = std::max(0.0f, e.bubbledMs - dt);
+                if (e.bubbledMs <= 0.0f) {
+                    e.bubbleDriftVx = e.bubbleDriftVy = 0.0f;
+                    g_audio.playSfx(SfxId::BubblePop);
+                    spawnParticles(e.x, e.y, 0x6ef3ff, 6);
+                }
+            }
+            if (e.timeFrozenMs > 0.0f) e.timeFrozenMs = std::max(0.0f, e.timeFrozenMs - dt);
+            if (e.windSlowMs > 0.0f) e.windSlowMs = std::max(0.0f, e.windSlowMs - dt);
+            if (e.frostSlowMs > 0.0f) e.frostSlowMs = std::max(0.0f, e.frostSlowMs - dt);
+            if (e.slowedMs > 0.0f) {
+                e.slowedMs = std::max(0.0f, e.slowedMs - dt);
+                if (std::fabs(e.targetX - e.x) > 0.3f || std::fabs(e.targetY - e.y) > 0.3f) {
+                    e.slowFxMs += dt;
+                    if (e.slowFxMs >= 140.0f) { e.slowFxMs = 0.0f; spawnSlimeDropParticle(e.x, e.y); }
+                }
+            } else {
+                e.slowFxMs = 0.0f;
+            }
             if (e.spawnInMs > 0.0f) { updateEnemySpawnIn(e, dt); continue; }
             float lerp = 1.0f - std::exp(-dt * 0.022f);
             float dx = e.targetX - e.x, dy = e.targetY - e.y;
@@ -1524,6 +1616,26 @@ static void drawNyarBody(const ActiveEnemy& e) {
     }
 
     float shoulderY = by - 12.0f;
+    for (int side = -1; side <= 1; side += 2) {
+        for (int armIdx = 0; armIdx < 2; ++armIdx) {
+            float shX = bx + side * (16.0f + armIdx * 4.0f);
+            float shY = shoulderY + armIdx * 9.0f;
+            float sway = std::sin(now * 0.0025f + armIdx * 1.4f + side) * 6.0f;
+            float elbowX = shX + side * (16.0f + armIdx * 4.0f);
+            float elbowY = shY - 4.0f + sway * 0.5f;
+            float handX = elbowX + side * (13.0f + armIdx * 3.0f);
+            float handY = elbowY + 12.0f + sway;
+            g_gfx.drawLine(shX, shY, elbowX, elbowY, 6.5f, hit ? 0xffffffu : 0x3b0764u, 0.55f);
+            g_gfx.drawLine(elbowX, elbowY, handX, handY, 6.5f, hit ? 0xffffffu : 0x3b0764u, 0.55f);
+            g_gfx.drawLine(shX, shY, elbowX, elbowY, 4.0f, col, 0.98f);
+            g_gfx.drawLine(elbowX, elbowY, handX, handY, 4.0f, col, 0.98f);
+            for (int c = -1; c <= 1; ++c) {
+                g_gfx.drawLine(handX, handY, handX + side * 6.0f + c * 2.0f, handY + 7.0f + std::abs(c) * 2.0f, 1.4f,
+                               hit ? 0xffffffu : 0x6b21a8u, 0.85f);
+            }
+        }
+    }
+    g_gfx.fillTriangle(bx - 27.0f, shoulderY - 3.0f, bx + 27.0f, shoulderY - 3.0f, bx, by + 30.0f, rim, 0.55f);
     g_gfx.fillEllipse(bx, shoulderY, 26.0f, 10.0f, rim, 0.55f);
     g_gfx.fillTriangle(bx - 24.0f, shoulderY - 2.0f, bx + 24.0f, shoulderY - 2.0f, bx, by + 27.0f, col, 0.99f);
     g_gfx.fillEllipse(bx, shoulderY, 23.0f, 8.5f, col, 0.99f);
@@ -1535,14 +1647,31 @@ static void drawNyarBody(const ActiveEnemy& e) {
 
     float headX = bx + std::sin(now * 0.0018f) * 1.5f;
     float headY = by - 28.0f + std::cos(now * 0.0022f) * 1.2f;
-    g_gfx.drawLine(headX - 6.0f, headY - 7.0f, headX - 15.0f, headY - 23.0f, 3.0f, rim, 0.9f);
-    g_gfx.drawLine(headX + 6.0f, headY - 7.0f, headX + 15.0f, headY - 23.0f, 3.0f, rim, 0.9f);
+    g_gfx.drawLine(headX - 6.0f, headY - 7.0f, headX - 15.0f, headY - 23.0f, 4.0f, rim, 0.85f);
+    g_gfx.drawLine(headX + 6.0f, headY - 7.0f, headX + 15.0f, headY - 23.0f, 4.0f, rim, 0.85f);
+    g_gfx.drawLine(headX - 3.0f, headY - 9.0f, headX - 6.0f, headY - 20.0f, 4.0f, rim, 0.85f);
+    g_gfx.drawLine(headX + 3.0f, headY - 9.0f, headX + 6.0f, headY - 20.0f, 4.0f, rim, 0.85f);
+    g_gfx.drawLine(headX - 6.0f, headY - 7.0f, headX - 15.0f, headY - 23.0f, 2.0f, col, 1.0f);
+    g_gfx.drawLine(headX + 6.0f, headY - 7.0f, headX + 15.0f, headY - 23.0f, 2.0f, col, 1.0f);
+    g_gfx.fillTriangle(headX - 10.0f, headY - 6.0f, headX + 10.0f, headY - 6.0f, headX, headY + 14.0f, rim, 0.65f);
+    g_gfx.fillEllipse(headX, headY - 4.0f, 10.0f, 8.0f, rim, 0.65f);
     g_gfx.fillTriangle(headX - 8.0f, headY - 5.0f, headX + 8.0f, headY - 5.0f, headX, headY + 12.0f, col, 1.0f);
     g_gfx.fillEllipse(headX, headY - 4.0f, 8.0f, 6.5f, col, 1.0f);
     float eyeGlow = std::sin(now * 0.006f) > -0.7f ? 0.95f : 0.35f;
-    g_gfx.fillRect(headX - 5.0f, headY - 5.0f, 3.0f, 1.5f, 0xff8c1a, eyeGlow);
-    g_gfx.fillRect(headX + 2.0f, headY - 5.0f, 3.0f, 1.5f, 0xff8c1a, eyeGlow);
+    g_gfx.fillRect(headX - 5.0f, headY - 5.0f, 3.0f, 1.4f, 0xff8c1a, eyeGlow);
+    g_gfx.fillRect(headX + 2.0f, headY - 5.0f, 3.0f, 1.4f, 0xff8c1a, eyeGlow);
+    g_gfx.fillRect(headX - 4.0f, headY - 5.0f, 1.5f, 1.4f, 0xffe066, eyeGlow);
+    g_gfx.fillRect(headX + 2.5f, headY - 5.0f, 1.5f, 1.4f, 0xffe066, eyeGlow);
     g_gfx.fillRect(headX - 0.7f, headY - 9.0f, 1.4f, 3.0f, 0xff47b6, 0.9f);
+
+    for (int i = 0; i < 16; ++i) {
+        float ea = (2.0f * PI_F * i) / 16.0f + 0.15f;
+        float ex = bx + std::cos(ea) * (10.0f + (i % 3) * 4.0f);
+        float ey = shoulderY + 4.0f + std::sin(ea) * (6.0f + (i % 2) * 5.0f);
+        if (std::sin(now * 0.004f + i * 2.1f) > -0.45f) {
+            g_gfx.fillRect(ex - 1.5f, ey, 3.0f, 1.0f, (i % 3 == 0) ? 0xff8c1au : 0xe9d5ffu, 0.85f);
+        }
+    }
 
     float heartPulse = 5.5f + std::sin(now * 0.008f) * 1.4f;
     g_gfx.fillCircle(bx, by - 2.0f, heartPulse + 5.0f, 0xff6b1a, 0.35f);
@@ -1784,6 +1913,22 @@ BossSpawnSprite bossSpawnSprite(const ActiveEnemy& e, float t) {
 } // namespace
 
 void renderEnemiesAndBossFx(const std::function<void(float, std::function<void()>)>& queueDraw) {
+    if (g_game.nyarSummoning) {
+        queueDraw(-1500.0f, []() {
+            // Phaser redraws the ritual on a 50 ms timer, so the growth steps in 50 ms increments
+            const float elapsed = 1400.0f - g_game.nyarSummonTimerMs;
+            const float q = std::min(1400.0f, std::floor(elapsed / 50.0f) * 50.0f);
+            if (q <= 0.0f) return;
+            const float t = q / 1400.0f;
+            const float cx = std::round(g_game.roomWidthPx / 2.0f), cy = std::round(g_game.roomHeightPx / 2.0f);
+            g_gfx.strokeCircle(cx, cy, 42.0f * t, 2.5f, 0x7e22ce, 0.8f * t);
+            g_gfx.strokeCircle(cx, cy, 26.0f * (1.0f - t * 0.35f), 1.8f, 0xff8c1a, 0.9f * t);
+            for (int i = 0; i < 6; ++i) {
+                float a = t * PI_F * 3.0f + (PI_F * 2.0f * i) / 6.0f;
+                g_gfx.fillCircle(cx + std::cos(a) * 34.0f * t, cy + std::sin(a) * 34.0f * t, 2.5f, 0xff8c1a, 0.9f);
+            }
+        });
+    }
     queueDraw(2000.0f, []() {
     for (const auto& th : g_game.everheartThorns) {
         if (!th.erupted) {
@@ -1904,8 +2049,9 @@ void renderEnemiesAndBossFx(const std::function<void(float, std::function<void()
                                e.y + std::sin(g_game.witchLaserAngle) * 200.0f, 1.5f, 0xffd275, 0.55f);
             } else if (g_game.witchLaserState == 2) {
                 g_gfx.drawLine(e.x, e.y, g_game.witchEndX, g_game.witchEndY, 6.0f, 0xffd275, 0.35f);
-                g_gfx.drawLine(e.x, e.y, g_game.witchEndX, g_game.witchEndY, 2.8f, 0xffe066, 0.9f);
-                g_gfx.drawLine(e.x, e.y, g_game.witchEndX, g_game.witchEndY, 1.2f, 0xffffff, 1.0f);
+                g_gfx.drawLine(e.x, e.y, g_game.witchEndX, g_game.witchEndY, 3.0f, 0xffe066, 0.9f);
+                g_gfx.drawLine(e.x, e.y, g_game.witchEndX, g_game.witchEndY, 1.3f, 0xffffff, 1.0f);
+                g_gfx.fillCircle(g_game.witchEndX, g_game.witchEndY, 3.0f, 0xffe066, 0.9f);
             }
         }
         });

@@ -156,6 +156,7 @@ struct ActiveHazard {
     float x = 0.0f, y = 0.0f;
     float radius = 8.0f;
     float phase = 0.0f;
+    float tickMs = 0.0f;
 };
 
 struct ActiveSpikeTrap {
@@ -193,7 +194,13 @@ struct ActiveSkeleton {
     int formationIndex = 0;
     bool flipX = false;
     bool alive = true;
+    float pathTimerMs = 0.0f; // cached BFS waypoint, refreshed on a short interval
+    float pathGoalX = 0.0f, pathGoalY = 0.0f;
+    float pathWpX = 0.0f, pathWpY = 0.0f;
+    bool pathDirect = true;
+    float riseMs = 240.0f; // spawn rise animation clock, 0 -> SKELETON_RISE_MS
 };
+constexpr float SKELETON_RISE_MS = 240.0f;
 
 struct ActivePet {
     const Data::PetDef* def = nullptr;
@@ -306,6 +313,7 @@ struct LocalPlayerActor {
     float spikePinnedMs = 0.0f;
     float staminaRegenMs = 0.0f;
     float statusTickMs = 0.0f;
+    float burnFxMs = 0.0f;
     float hitFlashMs = 0.0f;
     float windSlowMs = 0.0f;
     float respawnAnimMs = 0.0f;
@@ -419,6 +427,8 @@ struct GameCtx {
     bool simonPlaying = false;
     float simonPlayMs = 0.0f;
     int simonFlashRune = -1;
+    int simonTapRune = -1;
+    float simonTapMs = 0.0f;
 
     // Ambient fireflies & weather
     struct Firefly { float x, y, vx, vy, phase; };
@@ -456,6 +466,7 @@ struct GameCtx {
     float nyarTauntTimerMs = 0.0f;
     int l7WhisperStep = 0;
     bool nyarSummoning = false;
+    bool nyarSpawnFxPending = false; // set when the summon starts; the spawn burst plays once the boss appears
     float nyarSummonTimerMs = 0.0f;
     float nyarWaitToastCdMs = 0.0f;
     int nyarGrabbedIdx = 0;
@@ -498,6 +509,8 @@ struct GameCtx {
     int testWaveCount = 4;
     float testHealCdMs = 0.0f;
     int projSeq = 0;
+    uint64_t runElapsedMs = 0; // whole-run timer carried across floors (speedrun counter)
+    uint64_t runBaseMs = 0;
 
     // Camera
     float camX = 88.0f, camY = 88.0f, camZoom = 1.18f;
@@ -531,11 +544,14 @@ extern GameCtx g_game;
 
 // Shared helpers across game modules
 bool isRoomAuthority();
+std::string makeUid(const char* prefix); // prefix_peerId_epochMs_random, unique across peers
 bool isPointSolid(float x, float y, bool includeDoors = true);
+bool isWallSolid(float x, float y);
 void resolveCircleWalls(float& x, float& y, float radius, bool includeDoors);
 void triggerCameraShake(float ms, float intensityPx);
 void showToast(const std::string& msg, uint32_t color = 0x66ffd9);
 void spawnParticles(float x, float y, uint32_t color, int count);
+void spawnParticlesKeep(float x, float y, uint32_t color, int count); // same burst, but survives loadRoom
 void spawnFireParticles(float x, float y, int count);
 void spawnRoomLoot(const std::string& uid, LootSpawnState::Kind kind, float x, float y,
                    const std::string& itemId = "", int amount = 1, int uses = 0, bool broadcast = true);
@@ -547,6 +563,10 @@ void updateMirrorBeam(bool checkSolve);
 void solvePuzzle(const std::string& msg);
 void resetPuzzleBlocks(bool playSound);
 void triggerStarBomb(float x, float y, bool visualOnly = false);
+void broadcastItemFx(const LocalPlayerActor& actor, const std::string& itemId, float x, float y,
+                     bool hasTarget = false, float tx = 0.0f, float ty = 0.0f, int roll = -1);
+bool openSecretWallAt(float x, float y);
+void triggerStarseed(LocalPlayerActor& actor);
 
 // game_fx.cpp: scripted visual effects ported from the Phaser tweens
 void fxSpawn(float delayMs, float durMs, int layer, std::function<void(float)> draw,
@@ -612,11 +632,12 @@ void triggerGameOver(bool victory);
 void handlePrimaryAttack(LocalPlayerActor& actor);
 void handleSecondaryAction(LocalPlayerActor& actor);
 void useConsumable(LocalPlayerActor& actor, int slotIdx);
+bool useWanderingEyeWallBreak(LocalPlayerActor& actor, int slotIdx);
 void spawnWeaponAttack(float x, float y, float angle, const std::string& weaponId, const std::string& ownerId, bool isLocal);
 void createPlayerProjectile(float x, float y, float angle, float speed, float damage, uint32_t color,
                             bool homing, bool boomerang, int bouncesLeft, bool slows, bool bubbles,
                             const std::string& ownerId, bool burns = false, bool cometBoost = false,
-                            float customLifeMs = 1600.0f, bool slimeSplatter = false,
+                            float customLifeMs = 0.0f, bool slimeSplatter = false,
                             bool healsAlly = false, int healAmount = 3, bool freezes = false);
 void createEnemyProjectile(float x, float y, float angle, float speed, int damage, uint32_t color,
                            bool burns = false, const std::string& shooterUid = "",

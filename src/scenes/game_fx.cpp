@@ -316,6 +316,7 @@ void fxStarBombBlast(float x, float y) {
         p.dur = frand(280.0f, 460.0f);
         pieces->push_back(p);
     }
+    // Shrapnel is not in Phaser's roomGroup, so it outlives the room reload a wall-opening bomb triggers
     fxSpawn(0.0f, 460.0f, 1, [=](float t) {
         for (const auto& p : *pieces) {
             float e = easeQuadOut(fxProg(t, 0.0f, p.dur));
@@ -324,7 +325,26 @@ void fxStarBombBlast(float x, float y) {
             g_gfx.drawSpriteKey(p.tex, x + std::cos(p.a) * p.dist * e, y + std::sin(p.a) * p.dist * e, 0, sc, sc,
                                 p.spin * e * PI_F / 180.0f, p.tint, 1.0f - e);
         }
-    });
+    }, nullptr, false);
+}
+
+void spawnParticlesKeep(float x, float y, uint32_t color, int count) {
+    const int n = g_save.settings().particlesReduced ? std::max(1, count / 2) : count;
+    struct P { float dx, dy; };
+    auto ps = std::make_shared<std::vector<P>>();
+    for (int i = 0; i < n; ++i) {
+        float a = static_cast<float>(std::rand() % 628) * 0.01f;
+        float dist = static_cast<float>(10 + (std::rand() % 17));
+        ps->push_back({ std::cos(a) * dist, std::sin(a) * dist });
+    }
+    fxSpawn(0.0f, 280.0f, 1, [=](float t) {
+        float p = fxProg(t, 0.0f, 280.0f);
+        for (int i = 0; i < n; ++i) {
+            const auto& q = (*ps)[i];
+            g_gfx.drawSpriteKey((i % 2 == 0) ? "particle_star" : "particle_spark", x + q.dx * p, y + q.dy * p, 0, 1.0f,
+                                1.0f, 0.0f, color, 1.0f - p);
+        }
+    }, nullptr, false);
 }
 
 void fxMeteor(float mx, float my, std::function<void()> onImpact) {
@@ -468,6 +488,7 @@ void fxRipOut(const std::string& paletteId, float ax, float ay, uint32_t accent,
     });
 
     // Body: tug -> rip upward -> slam down -> settle
+    fxDelay(430.0f, [=]() { spawnParticles(ax, ay + 6.0f, 0x8b5a2b, 5); });
     std::string key = "player_" + paletteId;
     fxSpawn(0.0f, 560.0f, 1, [=](float t) {
         float x = ax, y = ay, sx, sy, tint = 0;
@@ -491,7 +512,6 @@ void fxRipOut(const std::string& paletteId, float ax, float ay, uint32_t accent,
         (void)tint;
         g_gfx.drawSpriteKey(key.c_str(), x, y, frame, sx, sy, 0.0f, tc, 1.0f);
     }, [=]() {
-        spawnParticles(ax, ay + 6.0f, 0x8b5a2b, 5);
         if (onDone) onDone();
     });
 }

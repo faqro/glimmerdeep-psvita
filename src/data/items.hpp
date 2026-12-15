@@ -1,6 +1,7 @@
 #pragma once
 #include "core/types.hpp"
 #include <string>
+#include <cmath>
 
 namespace Data {
 
@@ -13,6 +14,25 @@ inline constexpr uint32_t rarityColor(ItemRarity r) {
         case ItemRarity::Secret:    return 0xffb326;
     }
     return 0xffffff;
+}
+
+// Secret-rarity text pulse (Phaser applyRarityTextStyle): gold <-> orange, Sine.easeInOut yoyo, 750 ms each way
+inline float secretPulse(float animMs) {
+    float ph = std::fmod(animMs, 1500.0f) / 750.0f;
+    float lin = ph <= 1.0f ? ph : 2.0f - ph;
+    return 0.5f - 0.5f * std::cos(3.14159265f * lin);
+}
+
+inline uint32_t rarityDisplayColor(ItemRarity r, float animMs) {
+    if (r != ItemRarity::Secret) return rarityColor(r);
+    float t = secretPulse(animMs);
+    int gg = static_cast<int>(0xe0 + (0x8c - 0xe0) * t);
+    int bb = static_cast<int>(0x66 + (0x1a - 0x66) * t);
+    return 0xff0000u | (static_cast<uint32_t>(gg) << 8) | static_cast<uint32_t>(bb);
+}
+
+inline float rarityDisplayAlpha(ItemRarity r, float animMs) {
+    return r == ItemRarity::Secret ? 0.86f + 0.14f * (1.0f - secretPulse(animMs)) : 1.0f;
 }
 
 inline constexpr const char* rarityName(ItemRarity r) {

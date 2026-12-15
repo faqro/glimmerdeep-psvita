@@ -10,6 +10,8 @@
 
 // newlib's default heap is small: the game keeps the decoded atlas, the CA bundle copy and the WebRTC stack here
 extern "C" unsigned int _newlib_heap_size_user = 160u * 1024u * 1024u;
+// The default 256 KiB main-thread stack overflows in the 6x6 room-grid generators
+extern "C" unsigned int sceUserMainThreadStackSize = 2u * 1024u * 1024u;
 
 namespace {
 constexpr float FRAME_MS = 1000.0f / 60.0f;

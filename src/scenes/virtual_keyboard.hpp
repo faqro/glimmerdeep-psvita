@@ -50,6 +50,34 @@ public:
         const auto& m = g_input.menu();
         const auto& rows = getRows();
 
+        if (m.pointerValid) {
+            float ox = g_gfx.menuOffsetX();
+            float keyStartY = keyStartY_();
+
+            for (int r = 0; r < static_cast<int>(rows.size()); ++r) {
+                const auto& rkeys = rows[r];
+                int n = static_cast<int>(rkeys.size());
+                float keyW = (r == static_cast<int>(rows.size()) - 1) ? 46.0f : 22.0f;
+                float gap = (r == static_cast<int>(rows.size()) - 1) ? 6.0f : 2.0f;
+                float totalW = static_cast<float>(n) * keyW + static_cast<float>(n - 1) * gap;
+                float startX = ox + 180.0f - totalW * 0.5f;
+                float ky = keyStartY + static_cast<float>(r) * 20.0f;
+
+                for (int c = 0; c < n; ++c) {
+                    float kx = startX + static_cast<float>(c) * (keyW + gap);
+                    if (m.pointerX >= kx && m.pointerX <= kx + keyW &&
+                        m.pointerY >= ky - 9.0f && m.pointerY <= ky + 9.0f) {
+                        row_ = r;
+                        col_ = c;
+                        if (m.pointerClick) {
+                            pressKey(rkeys[c]);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+
         if (m.back) {
             g_audio.playSfx(SfxId::Hit);
             visible_ = false;
@@ -75,7 +103,7 @@ public:
             if (col_ > maxC) col_ = maxC;
         }
 
-        if (m.select) {
+        if (m.select && !m.pointerClick) {
             const std::string& k = rows[row_][col_];
             pressKey(k);
         }

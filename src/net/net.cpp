@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <psp2/appmgr.h>
 #include <psp2/kernel/processmgr.h>
 
 namespace Net {
@@ -19,6 +20,9 @@ namespace {
 constexpr const char* APP_ID = "glimmerdeep-roguelike-v2";
 constexpr int64_t HEARTBEAT_INTERVAL_MS = 3000;
 constexpr int64_t PEER_STALE_TIMEOUT_MS = 12000;
+constexpr int64_t REJOIN_RETRY_MS = 3000;
+constexpr int64_t REJOIN_START_WAIT_MS = 15000;
+constexpr int64_t REJOIN_GIVE_UP_MS = 60000;
 constexpr const char* IDENTITY_PATH = "ux0:data/glimmerdeep/identity.key";
 constexpr const char* NET_CFG_PATH = "ux0:data/glimmerdeep/net.cfg";
 constexpr const char* NET_LOG_PATH = "ux0:data/glimmerdeep/net.log";
@@ -209,6 +213,7 @@ void Session::clearCallbacks() {
     onPlayAgain = nullptr;
     onChatMessage = nullptr;
     onConnectionError = nullptr;
+    onRejoin = nullptr;
 }
 
 void Session::teardownRoom() {
@@ -230,6 +235,7 @@ void Session::teardownRoom() {
 }
 
 void Session::disconnect() {
+    rejoining_ = false;
     teardownRoom();
     players.clear();
     mode = Mode::Solo;
@@ -272,6 +278,7 @@ void Session::joinGame(const std::string& code, const std::string& name, const s
 }
 
 void Session::connectRoomAnyBackend(const std::string& code, bool isHost) {
+    takeResumeEvent(); // a resume from before this room is no reason to rejoin it
     startFailed_ = false;
     connectRoom(code, isHost);
     if (room_ || connectionError.empty()) return;
@@ -308,6 +315,7 @@ void Session::switchBackend(Backend b) {
 
 void Session::reportError(const std::string& msg) {
     logNet("ERROR %s", msg.c_str());
+    if (rejoining_) return; // the rejoin retries and reports once if it gives up
     connectionError = msg;
     if (onConnectionError) onConnectionError(msg);
     if (onLobbyUpdate) onLobbyUpdate();
@@ -349,6 +357,8 @@ bool Session::hasDirectPeers() const {
     return room_ && !room_->getPeers().empty();
 }
 
+static int64_t s_roomJoinedMs = 0;
+
 void Session::connectRoom(const std::string& code, bool isHost) {
     connectionError.clear();
     localJoinedAt = isHost ? 0 : epochMs();
@@ -366,6 +376,7 @@ void Session::connectRoom(const std::string& code, bool isHost) {
         return;
     }
     localPeerId = room_->getPeerId();
+    s_roomJoinedMs = nowMs();
     logNet("JOIN_ROOM code=%s peerId=%s backend=%s isHost=%d", code.c_str(), localPeerId.c_str(),
            backend == Backend::Mqtt ? "mqtt" : "nostr", isHost ? 1 : 0);
     LobbyPlayer me;
@@ -413,7 +424,98 @@ void Session::setupRoom() {
     }));
 }
 
+bool Session::takeResumeEvent() {
+    bool resumed = false;
+    // Bounded and reset on every read: an emulator can report success without ever draining the queue or filling the event
+    for (int i = 0; i < 16; ++i) {
+        SceAppMgrSystemEvent ev = {};
+        if (sceAppMgrReceiveSystemEvent(&ev) < 0 || ev.systemEvent == 0) break;
+        if (ev.systemEvent == SCE_APPMGR_SYSTEMEVENT_ON_RESUME) resumed = true;
+    }
+    return resumed;
+}
+
+// Suspending the app (PS button) closes every socket: the relay connections and the peer links are gone for good.
+// Throw the whole network stack away; the identity key on the memory card gives the new client the same user ID.
+void Session::dropConnection() {
+    teardownRoom();
+    players.clear();
+    if (client_) {
+        client_->shutdown();
+        client_.reset();
+    }
+    started_ = false;
+    startFailed_ = false;
+}
+
+// Rejoin the room as a client with the same user ID: the host sees the same uid come back and sends the saved
+// player (the Phaser reconnect flow, `start` with restorePlayer), so the run continues where it was left.
+void Session::rejoinAfterResume() {
+    logNet("RESUME rejoin code=%s", inviteCode.c_str());
+    rejoinCode_ = inviteCode;
+    dropConnection();
+    mode = Mode::Client;
+    connectionError.clear();
+    rejoining_ = true;
+    rejoinNextTryMs_ = nowMs();
+    rejoinGiveUpMs_ = rejoinNextTryMs_ + REJOIN_GIVE_UP_MS;
+    rejoinStartWaitMs_ = 0;
+    if (onRejoin) onRejoin(false);
+}
+
+void Session::failRejoin() {
+    logNet("RESUME rejoin failed");
+    rejoining_ = false;
+    teardownRoom();
+    connectionError = "Could not rejoin the room";
+    if (onRejoin) onRejoin(true);
+    if (onConnectionError) onConnectionError(connectionError);
+    if (onLobbyUpdate) onLobbyUpdate();
+}
+
+void Session::updateRejoin() {
+    if (!rejoining_) return;
+    const int64_t now = nowMs();
+    if (room_) {
+        if (now < rejoinStartWaitMs_) return;
+        // Joined but no host answered: start over while there is time (the network may have come back late)
+        if (now >= rejoinGiveUpMs_) {
+            failRejoin();
+            return;
+        }
+        dropConnection();
+        rejoinNextTryMs_ = now;
+        return;
+    }
+    if (now >= rejoinGiveUpMs_) {
+        failRejoin();
+        return;
+    }
+    if (now < rejoinNextTryMs_) return;
+    rejoinNextTryMs_ = now + REJOIN_RETRY_MS;
+    startFailed_ = false;
+    connectRoom(rejoinCode_, false);
+    if (room_) rejoinStartWaitMs_ = now + REJOIN_START_WAIT_MS;
+}
+
 void Session::update() {
+    // A resume event only counts when the connection really died: the app can be told it resumed without ever being suspended,
+    // and rebuilding a healthy session every few seconds is worse than doing nothing.
+    static int64_t pendingResumeMs = 0;
+    if (takeResumeEvent() && pendingResumeMs == 0) pendingResumeMs = std::max<int64_t>(1, nowMs());
+    if (pendingResumeMs != 0 && (!room_ || mode == Mode::Solo || inviteCode.empty())) pendingResumeMs = 0;
+    if (pendingResumeMs != 0 && nowMs() - pendingResumeMs >= 4000) {
+        bool heardPeer = false;
+        for (const auto& kv : lastSeen_) if (kv.second >= pendingResumeMs) heardPeer = true;
+        const bool dead = relaysUp_ == 0 || (players.size() > 1 && !heardPeer);
+        pendingResumeMs = 0;
+        static int64_t lastRejoinMs = -1000000;
+        logNet("RESUME check dead=%d relays=%d players=%d", dead ? 1 : 0, relaysUp_, static_cast<int>(players.size()));
+        if (dead && nowMs() - s_roomJoinedMs > 15000 && nowMs() - lastRejoinMs > 60000) {
+            lastRejoinMs = nowMs();
+            rejoinAfterResume();
+        }
+    }    updateRejoin();
     if (client_) client_->update();
     if (room_ && mode != Mode::Solo && nowMs() >= nextHeartbeatMs_) {
         nextHeartbeatMs_ = nowMs() + HEARTBEAT_INTERVAL_MS;
@@ -435,7 +537,7 @@ bool Session::markSeenRelay(const std::string& id) {
 void Session::sendRelay(int ch, const Json& data, const std::string& to, const std::string& from, const std::string& excludePeer) {
     if (!relayAct_.valid() || directPeers_.empty()) return;
     char idbuf[96];
-    std::snprintf(idbuf, sizeof(idbuf), "%s_%d_%lld", from.c_str(), ++relaySeq_, (long long)epochMs());
+    std::snprintf(idbuf, sizeof(idbuf), "%s_%d_%u", from.c_str(), ++relaySeq_, static_cast<unsigned>(epochMs() & 0xffffffffll));
     const std::string id = idbuf;
     markSeenRelay(id);
     Json env = Json::object();
@@ -550,6 +652,7 @@ void Session::dispatch(int ch, const Json& data, const std::string& from) {
                 const Json* restore = data.has("restorePlayer") ? &data.get("restorePlayer") : nullptr;
                 onGameStart(static_cast<uint32_t>(data.get("seed").asInt(0)), (int)data.get("levelIndex").asInt(0), restore);
             }
+            rejoining_ = false;
             break;
         case CH_PSTATE:
             if (onRemotePlayerState) onRemotePlayerState(data, from);
@@ -594,6 +697,18 @@ void Session::dispatch(int ch, const Json& data, const std::string& from) {
 void Session::handleLobby(const Json& info, const std::string& from) {
     lastSeen_[from] = nowMs();
     if (from == localPeerId) return;
+    // The same user back under a new peer ID (rejoined after a suspend or a crash) replaces its stale entry, so the
+    // host can hand the saved player back before the old link has timed out
+    if (!findPlayer(from)) {
+        const std::string uid = info.get("uid").asString("");
+        std::vector<std::string> stale;
+        if (!uid.empty()) {
+            for (const auto& p : players) {
+                if (p.peerId != localPeerId && p.uid == uid) stale.push_back(p.peerId);
+            }
+        }
+        for (const auto& s : stale) handlePeerLeave(s);
+    }
     if (static_cast<int>(players.size()) >= MAX_PLAYERS && !findPlayer(from)) return;
     LobbyPlayer full = lobbyFrom(info, from);
     LobbyPlayer* existing = findPlayer(from);

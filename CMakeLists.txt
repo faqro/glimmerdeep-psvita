@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(glimmerdeep_psvita VERSION 1.10.2 LANGUAGES C CXX)
+project(glimmerdeep_psvita VERSION 1.10.3 LANGUAGES C CXX)
 
 if(NOT VITA)
     message(FATAL_ERROR "Configure with the Vita toolchain file: -DCMAKE_TOOLCHAIN_FILE=cmake/VitaToolchain.cmake (VITASDK must be set)")
@@ -36,7 +36,7 @@ target_include_directories(glimmerdeep PRIVATE
 target_compile_options(glimmerdeep PRIVATE
     -O3 -Wall -Wextra -Wno-unused-parameter -fno-rtti)
 target_link_libraries(glimmerdeep PRIVATE wiistero::wiistero
-    SceCtrl_stub SceTouch_stub SceDisplay_stub SceAudio_stub SceSysmem_stub SceKernelThreadMgr_stub
+    SceCtrl_stub SceTouch_stub SceDisplay_stub SceAudio_stub SceSysmem_stub SceKernelThreadMgr_stub SceAppMgr_stub
     SceKernelModulemgr_stub SceIofilemgr_stub SceRtc_stub SceProcessmgr_stub SceCommonDialog_stub m)
 
 include("$ENV{VITASDK}/share/vita.cmake")
