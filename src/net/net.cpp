@@ -17,7 +17,7 @@ Session g_net;
 
 namespace {
 
-constexpr const char* APP_ID = "glimmerdeep-roguelike-v2";
+constexpr const char* APP_ID = "glimmerdeep-roguelike-v3";
 constexpr int64_t HEARTBEAT_INTERVAL_MS = 3000;
 constexpr int64_t PEER_STALE_TIMEOUT_MS = 12000;
 constexpr int64_t REJOIN_RETRY_MS = 3000;

@@ -748,7 +748,7 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
             std::string iid = (i == 0 && forceHeartdew) ? std::string("heartdew_potion") : Inventory::rollBossCombatItemId(rng);
             const std::string uid = makeUid("nyr");
             std::string uidS = uid;
-            const std::string tex = (Assets::findTexId(("item_" + iid).c_str()) != Assets::TexId::COUNT) ? "item_" + iid : std::string("item_shard");
+            const std::string tex = (Assets::findTexId(("item_" + iid).c_str()) != Assets::TexId::COUNT || iid == "pocket_watch") ? "item_" + iid : std::string("item_shard");
             fxSpawn(0.0f, 360.0f, 0, [=](float) {
                 g_gfx.fillEllipse(tx, ty + 4.0f, 5.0f, 2.0f, 0x05030a, 0.7f);
             }, nullptr, false);
@@ -1410,6 +1410,7 @@ void updateEnemies(float dt) {
     }
 
     g_game.enemies.reserve(g_game.enemies.size() + 24); // spawns during the loop must not invalidate references
+    if (g_game.timeWarpMs > 0.0f) { dt *= 0.25f; sec = dt / 1000.0f; } // Pocket Watch: timers and movement run at quarter rate
     for (size_t idx = 0; idx < g_game.enemies.size(); ++idx) {
         ActiveEnemy& e = g_game.enemies[idx];
         if (!e.alive) continue;
