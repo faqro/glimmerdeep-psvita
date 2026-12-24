@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(glimmerdeep_psvita VERSION 1.11.1 LANGUAGES C CXX)
+project(glimmerdeep_psvita VERSION 1.11.2 LANGUAGES C CXX)
 
 if(NOT VITA)
     message(FATAL_ERROR "Configure with the Vita toolchain file: -DCMAKE_TOOLCHAIN_FILE=cmake/VitaToolchain.cmake (VITASDK must be set)")
@@ -41,7 +41,7 @@ target_link_libraries(glimmerdeep PRIVATE wiistero::wiistero
 
 include("$ENV{VITASDK}/share/vita.cmake")
 set(VITA_TITLE_ID "GLMD00001" CACHE STRING "Vita title ID (4 capital letters + 5 digits)")
-set(VITA_APP_VERSION "01.10" CACHE STRING "Vita app version (MM.mm)")
+set(VITA_APP_VERSION "01.11" CACHE STRING "Vita app version (MM.mm)")
 vita_create_self(glimmerdeep.self glimmerdeep)
 set(VPK_EXTRA "")
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/sce_sys/icon0.png")
