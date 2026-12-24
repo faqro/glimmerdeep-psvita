@@ -463,7 +463,7 @@ void applyNetBossFx(const Net::Json& fx) {
                 static_cast<float>(p.at(0).asNumber(0.0)),
                 static_cast<float>(p.at(1).asNumber(0.0)),
                 static_cast<float>(p.at(2).asNumber(0.0)),
-                96.0f, false
+                72.0f, false
             });
         }
         g_game.everheartTetherMs = (h.get("te").asInt(0) != 0) ? 100.0f : 0.0f;
@@ -977,7 +977,7 @@ void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowF
         if (g_game.everheartSecondPulseMs >= 0.0f) {
             g_game.everheartSecondPulseMs -= dt;
             if (g_game.everheartSecondPulseMs < 0.0f) {
-                g_game.everheartPulses.push_back({ e.x, e.y, 14.0f, 96.0f, false });
+                g_game.everheartPulses.push_back({ e.x, e.y, 14.0f, 72.0f, false });
                 g_game.everheartSecondPulseMs = -1.0f;
             }
         }
@@ -1011,20 +1011,14 @@ void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowF
                                                        clampf(tgtY + std::sin(ta) * 34.0f, 26.0f, 150.0f), 850.0f, false, false });
                 }
             } else if (mode == 1) {
-                g_game.everheartPulses.push_back({ e.x, e.y, 14.0f, 96.0f, false });
+                g_game.everheartPulses.push_back({ e.x, e.y, 14.0f, 72.0f, false });
                 g_game.everheartSecondPulseMs = 520.0f;
             } else {
                 if (dist <= 76.0f && !tgtActor.state.downed) {
                     g_game.everheartTetherMs = 1800.0f;
                     showToast("Everheart tether! Move away to break!", 0xff47b6);
-                } else if (countMinions(false) < 2) {
-                    float sx = clampf(e.x + ((std::rand() % 2) ? -24.0f : 24.0f), 28.0f, 148.0f);
-                    float sy = clampf(e.y + ((std::rand() % 2) ? -20.0f : 20.0f), 28.0f, 148.0f);
-                    const std::string uid = makeUid("badd");
-                    spawnBossAdd(uid.c_str(), "shadow_mote", sx, sy);
-                    spawnParticles(sx, sy, accent, 8);
                 } else {
-                    g_game.everheartPulses.push_back({ e.x, e.y, 14.0f, 96.0f, false });
+                    g_game.everheartPulses.push_back({ e.x, e.y, 14.0f, 72.0f, false });
                 }
             }
         }
