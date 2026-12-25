@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(glimmerdeep_psvita VERSION 1.11.3 LANGUAGES C CXX)
+project(glimmerdeep_psvita VERSION 1.11.4 LANGUAGES C CXX)
 
 if(NOT VITA)
     message(FATAL_ERROR "Configure with the Vita toolchain file: -DCMAKE_TOOLCHAIN_FILE=cmake/VitaToolchain.cmake (VITASDK must be set)")

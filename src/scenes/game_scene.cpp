@@ -135,7 +135,7 @@ void updateFloorWeather(float dt) {
         if (g_game.acidRainDmgTimerMs <= 0.0f) {
             g_game.acidRainDmgTimerMs = 7000.0f;
             for (auto& lp : g_game.localPlayers) {
-                if (!lp.state.downed) damagePlayer(lp, 1);
+                if (!lp.state.downed && !StatusEffects::has(lp.state.statusEffects, StatusEffectId::Fireproof)) damagePlayer(lp, 1);
             }
         }
     } else {
@@ -3184,7 +3184,7 @@ void updateGame(float dt) {
                 }
                 if (!refreshed) StatusEffects::add(lp.state.statusEffects, burnId, 3000.0f);
             }
-            if (h.tickMs <= 0.0f) {
+            if (h.tickMs <= 0.0f && !StatusEffects::has(lp.state.statusEffects, StatusEffectId::Fireproof)) {
                 anyHit = true;
                 damagePlayer(lp, 1);
             }
