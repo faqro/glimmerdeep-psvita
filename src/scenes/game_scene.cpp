@@ -707,7 +707,7 @@ void handleInteract(LocalPlayerActor& actor) {
         healingShrinePos(r, sx, sy);
         if (dist2(px, py, sx, sy) < 32.0f) {
             markActorUsedHealing(r, actor.state.id);
-            int heal = (startPlatformActive(r) || g_game.floor.modifier == LevelModifierId::LunarBloom) ? 6 : 4;
+            int heal = (startPlatformActive(r) || r.chamberShrine || g_game.floor.modifier == LevelModifierId::LunarBloom) ? 6 : 4;
             actor.state.hp = std::min(actor.state.maxHp, actor.state.hp + heal);
             g_game.healedAtAll = true;
             g_audio.playSfx(SfxId::Heal);
@@ -825,11 +825,11 @@ void handleInteract(LocalPlayerActor& actor) {
             } else if (g_net.mode == Net::Mode::Solo) {
                 if (actor.state.hp >= actor.state.maxHp) { showToast("Already at full HP!", 0xffe066); return; }
                 pil.used = true;
-                actor.state.hp = std::min(actor.state.maxHp, actor.state.hp + 4);
+                actor.state.hp = std::min(actor.state.maxHp, actor.state.hp + 5);
                 g_audio.playSfx(SfxId::Heal);
                 spawnParticles(pilX, pilY, 0x66ffd9, 10);
                 spawnParticles(pilX, pilY, 0x94a3b8, 8);
-                showToast("Pillar restored 2 Hearts!", 0x66ffd9);
+                showToast("Pillar restored 2.5 Hearts!", 0x66ffd9);
             } else {
                 const RemotePlayerState* downed = nullptr;
                 for (const auto& kv : g_game.remotePlayers)
@@ -2681,7 +2681,7 @@ static std::string promptForActor(const LocalPlayerActor& actor) {
         dist2(px, py, g_game.roomWidthPx * 0.5f, g_game.roomHeightPx * 0.5f) < 32.0f) return "Enter Portal";
     for (const auto& pil : r.pillars) {
         if (!pil.used && dist2(px, py, pil.tx * 16.0f + 16.0f, pil.ty * 16.0f + 16.0f) < 32.0f) {
-            return (g_net.mode == Net::Mode::Solo && !g_localCoopActive) ? "Pillar Blessing (+2 Hearts)" : "Pillar Revive";
+            return (g_net.mode == Net::Mode::Solo && !g_localCoopActive) ? "Pillar Blessing (+2.5 Hearts)" : "Pillar Revive";
         }
     }
     if (puzzleRoom && r.hasBlockPuzzle && dist2(px, py, r.blockResetTx * 16.0f + 8.0f, r.blockResetTy * 16.0f + 8.0f) < 26.0f)
