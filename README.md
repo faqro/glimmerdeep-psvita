@@ -31,7 +31,7 @@ Settings > Game > **Graphics** switches between HIGH (rasterised at 960x544) and
    python tools/pack_wii_assets.py
    ```
    The atlas is still packed in the GX tiled texture layout shared with the Wii port; the renderer untiles it at startup.
-2. Wiistero: CMake downloads the pre-built `vita-armv7` pack of the `faqro/wiistero-homebrew` release `v0.27.0a8` (checked against the SHA-256 pinned in `CMakeLists.txt`; update `WIISTERO_TAG` and `WIISTERO_SHA256` together to change version). To use an unpacked local build instead, pass `-DWIISTERO_PACK_DIR=<pack>`:
+2. Wiistero: CMake downloads the pre-built `vita-armv7` pack of the `faqro/wiistero-homebrew` release `v0.27.0a9` (checked against the SHA-256 pinned in `CMakeLists.txt`; update `WIISTERO_TAG` and `WIISTERO_SHA256` together to change version). To use an unpacked local build instead, pass `-DWIISTERO_PACK_DIR=<pack>`:
    ```sh
    # in a checkout of wiistero-homebrew
    cmake -S . -B build-vita -G Ninja -DCMAKE_TOOLCHAIN_FILE=toolchains/VitaToolchain.cmake -DCMAKE_BUILD_TYPE=Release
@@ -53,4 +53,6 @@ Save data, the Wiistero identity key and the network log live in `ux0:data/glimm
 Not yet tested on real hardware; online play needs Wi-Fi and the PS button (suspend) drops the room connection, so rejoin after resuming.
 
 ## Releases
-Publishing a GitHub Release runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds `glimmerdeep.vpk` in the `vitasdk/vitasdk` container (Wiistero is the pinned pre-built v0.27.0a8 pack, downloaded during configure) and attaches it to the release.
+Publishing a GitHub Release runs [`.github/workflows/release.yml`](.github/workflows/release.yml), which builds `glimmerdeep.vpk` in the `vitasdk/vitasdk` container (Wiistero is the pinned pre-built v0.27.0a9 pack, downloaded during configure) and attaches it to the release.
+
+**TURN relay for co-op.** To let players behind strict NATs connect, set the repository variable `TURN_CREDENTIALS_URL` (Settings > Secrets and variables > Actions > Variables) to the URL of the Phaser version's turn-credentials Worker (the value used for its `VITE_TURN_CREDENTIALS_URL`). The release workflow bakes only that URL into the build; the game fetches short-lived Cloudflare TURN credentials from it over HTTPS when co-op starts (`src/net/turn_credentials.cpp`) and adds them to the default STUN servers. If the variable is not set, or the Worker cannot be reached, co-op uses STUN only. For a local build, put `#define GD_TURN_CREDENTIALS_URL "https://your-worker.example/"` in `src/net/turn_config.hpp` (git-ignored).

@@ -12,8 +12,8 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # Wiistero: the vita-armv7 pack. Either an already unpacked pack (for example a local build of faqro/wiistero-homebrew:
 # `cmake --build <build> --target wiistero_pack`, then pass <build>/wiistero-core/pack/stage as WIISTERO_PACK_DIR), or the
 # pre-built pack of the faqro/wiistero-homebrew release (downloaded and checked against the SHA-256 below).
-set(WIISTERO_TAG    "v0.27.0a8" CACHE STRING "Release tag of faqro/wiistero-homebrew to use")
-set(WIISTERO_SHA256 "d7aae312678b1c9dbd63d40446788e544916ef0779e748f69176be67f8021a97" CACHE STRING "SHA-256 of that release's vita-armv7 archive")
+set(WIISTERO_TAG    "v0.27.0a9" CACHE STRING "Release tag of faqro/wiistero-homebrew to use")
+set(WIISTERO_SHA256 "2beec883b3747c237e43072144dda1e1cb60616be0e63279b63d69a9438b5da7" CACHE STRING "SHA-256 of that release's vita-armv7 archive")
 set(WIISTERO_PACK_DIR "" CACHE PATH "An already unpacked vita-armv7 pack to use instead of downloading one")
 if(WIISTERO_PACK_DIR)
     find_package(wiistero CONFIG REQUIRED PATHS "${WIISTERO_PACK_DIR}/cmake" NO_DEFAULT_PATH)
