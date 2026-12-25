@@ -384,6 +384,7 @@ struct GameCtx {
     bool transitioningLevel = false;
 
     uint64_t runStartMs = 0;
+    uint32_t runDateNum = 0;
     float elapsedMs = 0.0f;
     float visualMs = 0.0f; // elapsedMs for ambient visuals only; runs at quarter rate while the Pocket Watch is active
     int totalShardsCollected = 0;
@@ -568,7 +569,7 @@ void destroyCrateByKey(const std::string& key, bool particles);
 void updateMirrorBeam(bool checkSolve);
 void solvePuzzle(const std::string& msg);
 void resetPuzzleBlocks(bool playSound);
-void triggerStarBomb(float x, float y, bool visualOnly = false);
+void triggerStarBomb(float x, float y, bool visualOnly = false, bool opensSecretWalls = true);
 void broadcastItemFx(const LocalPlayerActor& actor, const std::string& itemId, float x, float y,
                      bool hasTarget = false, float tx = 0.0f, float ty = 0.0f, int roll = -1);
 bool openSecretWallAt(float x, float y);
@@ -617,7 +618,7 @@ void playRipOutSelf(LocalPlayerActor& a, uint32_t accent);
 void updateCapes(float dt);
 void drawPlayerCape(const CapeRig& rig, const PlayerStateSnapshot& ps);
 void drawPlayerFlames(const PlayerStateSnapshot& ps, float x, float y, bool front);
-void damagePlayer(LocalPlayerActor& actor, int rawDmg, bool fromBurn = false, bool fromProjectile = false);
+void damagePlayer(LocalPlayerActor& actor, int rawDmg, bool fromBurn = false, bool fromProjectile = false, bool ignoreGiant = false);
 void damageEnemy(ActiveEnemy& enemy, float dmg, bool hasKb = false, float kbAngle = 0.0f);
 // Status durations travel with enemy_hit / enemy_move so the room's simulating peer applies the effects a follower caused
 void putEnemyStatus(Net::Json& ev, const ActiveEnemy& e);

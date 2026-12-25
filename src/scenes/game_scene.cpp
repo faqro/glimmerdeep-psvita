@@ -618,8 +618,9 @@ void triggerEventAltar(LocalPlayerActor& actor) {
         showToast("Sacrificed 2 HP for an item!", 0xff75c3);
     } else {
         const auto& biome = Data::BIOMES[std::min(g_game.levelIndex, Data::BIOME_COUNT - 1)];
-        actor.state.shards += 4;
-        g_game.totalShardsCollected += 4;
+        int loreShards = Inventory::scaleShardAmount(4);
+        actor.state.shards += loreShards;
+        g_game.totalShardsCollected += loreShards;
         g_audio.playSfx(SfxId::Pickup);
         showToast(biome.loreSnippet, 0xb8a1ff);
     }
@@ -661,7 +662,7 @@ void handleInteract(LocalPlayerActor& actor) {
                 if (!l.bonusItemId.empty()) {
                     spawnRoomLoot(makeUid("ch_itm2"), LootSpawnState::Kind::Item, l.x + 14.0f, l.y + 10.0f, l.bonusItemId);
                 }
-                int extra = (g_game.floor.modifier == LevelModifierId::Starfall) ? 6 : 3;
+                int extra = Inventory::scaleShardAmount((g_game.floor.modifier == LevelModifierId::Starfall) ? 6 : 3);
                 spawnRoomLoot(makeUid("ch_sh"), LootSpawnState::Kind::Shard, l.x - 14.0f, l.y + 8.0f, "", extra);
                 return;
             }
@@ -1308,12 +1309,19 @@ void setupNetworkingCallbacks() {
                         re.hp = 0.0f;
                         re.alive = false;
                         const auto* ed = Data::findEnemy(re.defId);
+                        int baseShard = ed ? ed->shardDrop : 2;
                         int bonus = (g_game.floor.modifier == LevelModifierId::GreedyShadows) ? 1 : 0;
-                        tr.loot.push_back({ makeUid("sh"), LootSpawnState::Kind::Shard, re.x, re.y, "", "",
-                                            0, (ed ? ed->shardDrop : 2) + bonus, false });
+                        int shardAmount = (baseShard > 0) ? Inventory::scaleShardAmount(baseShard + bonus) : 0;
+                        if (shardAmount > 0) {
+                            tr.loot.push_back({ makeUid("sh"), LootSpawnState::Kind::Shard, re.x, re.y, "", "",
+                                                0, shardAmount, false });
+                        }
                         bool allDead = true;
                         for (const auto& oe : tr.enemies) if (oe.alive) { allDead = false; break; }
-                        if (allDead) { tr.cleared = true; tr.doorsLocked = false; }
+                        if (allDead) {
+                            tr.cleared = true;
+                            if (!(g_game.levelIndex == 6 && tr.type == RoomType::Boss)) tr.doorsLocked = false;
+                        }
                     }
                     break;
                 }
@@ -1449,13 +1457,14 @@ void setupNetworkingCallbacks() {
             RoomData& r = g_game.floor.rooms[gy][gx];
             bool selfAuth = (g_game.currentRoom == &r && isRoomAuthority());
             bool prevLocked = r.doorsLocked;
+            bool prevBoss = r.bossDefeated;
             r.visited = r.visited || rs.get("visited").asBool(false);
             r.secretRevealed = rs.get("secretRevealed").asBool(r.secretRevealed);
             r.anvilUsed = r.anvilUsed || rs.get("anvilUsed").asBool(false);
             r.puzzleSolved = rs.get("puzzleSolved").asBool(r.puzzleSolved);
             if (!selfAuth) {
                 r.cleared = rs.get("cleared").asBool(r.cleared);
-                r.doorsLocked = rs.get("doorsLocked").asBool(r.doorsLocked);
+                r.doorsLocked = (g_game.levelIndex == 6 && r.type == RoomType::Boss) ? true : rs.get("doorsLocked").asBool(r.doorsLocked);
                 r.bossDefeated = rs.get("bossDefeated").asBool(r.bossDefeated);
             }
             for (const auto& ck : rs.get("brokenCrates").items()) {
@@ -1560,6 +1569,7 @@ void setupNetworkingCallbacks() {
             if (g_game.currentRoom == &r && !selfAuth) {
                 if (prevLocked && !r.doorsLocked) g_audio.playSfx(SfxId::Unlock);
                 if (r.type == RoomType::Boss && r.bossDefeated) {
+                    if (!prevBoss) g_audio.playSfx(SfxId::BossDead);
                     g_audio.stopBossLaughLoop();
                     g_audio.setMusicTrack(normalMusicTrack());
                 }
@@ -1582,8 +1592,9 @@ void setupNetworkingCallbacks() {
         if (inRoom && isRoomAuthority()) return;
 
         bool prevLocked = r.doorsLocked;
+        bool prevBoss = r.bossDefeated;
         r.cleared = sync.get("cleared").asBool(r.cleared);
-        r.doorsLocked = sync.get("doorsLocked").asBool(r.doorsLocked);
+        r.doorsLocked = (g_game.levelIndex == 6 && r.type == RoomType::Boss) ? true : sync.get("doorsLocked").asBool(r.doorsLocked);
         if (sync.has("bossDefeated")) r.bossDefeated = sync.get("bossDefeated").asBool(r.bossDefeated);
         applyAnvilDoorSync();
 
@@ -1662,6 +1673,7 @@ void setupNetworkingCallbacks() {
             if (sync.has("fx")) applyNetBossFx(sync.get("fx"));
             if (prevLocked && !r.doorsLocked) g_audio.playSfx(SfxId::Unlock);
             if (r.type == RoomType::Boss && r.bossDefeated) {
+                if (!prevBoss) g_audio.playSfx(SfxId::BossDead);
                 g_audio.stopBossLaughLoop();
                 g_audio.setMusicTrack(normalMusicTrack());
             } else if (r.type == RoomType::Boss && !r.bossDefeated && g_game.levelIndex == 6 && aliveIds.count("boss")) {
@@ -1984,10 +1996,11 @@ void smashCrate(ActiveCrate& c) {
     }
     spawnParticles(c.x, c.y, 0xb08968, 5);
     bool hasCrown = (Inventory::hasArtifact(g_game.curPlayer().inventory, "moth_crown") != -1);
-    int roll = std::rand() % 100;
-    if (hasCrown && roll < 25) {
+    // The tutorial teaches crate smashing for shards, so it keeps the old 40% drop chance.
+    bool dropShard = g_game.isTutorial ? ((std::rand() % 100) < 40) : ((std::rand() % (100 * Inventory::SHARD_YIELD_DIVISOR)) < 40);
+    if (hasCrown && (std::rand() % 100) < 25) {
         spawnRoomLoot(makeUid("cr_ht"), LootSpawnState::Kind::Heart, c.x, c.y);
-    } else if (roll < 40) {
+    } else if (dropShard) {
         spawnRoomLoot(makeUid("cr"), LootSpawnState::Kind::Shard, c.x, c.y, "", 1);
     }
 }
@@ -2013,8 +2026,8 @@ void solvePuzzle(const std::string& msg) {
         if (r.type == RoomType::Secret) {
             std::string chestItem = Inventory::rollSecretChestItemId(rng);
             spawnRoomLoot(makeUid("sec_ch"), LootSpawnState::Kind::Chest, 88.0f, 88.0f, chestItem);
-            spawnRoomLoot(makeUid("sec_s1"), LootSpawnState::Kind::Shard, 64.0f, 88.0f, "", 5);
-            spawnRoomLoot(makeUid("sec_s2"), LootSpawnState::Kind::Shard, 112.0f, 88.0f, "", 5);
+            spawnRoomLoot(makeUid("sec_s1"), LootSpawnState::Kind::Shard, 64.0f, 88.0f, "", Inventory::scaleShardAmount(5));
+            spawnRoomLoot(makeUid("sec_s2"), LootSpawnState::Kind::Shard, 112.0f, 88.0f, "", Inventory::scaleShardAmount(5));
         } else {
             std::string itemId = (g_game.isTutorial && r.tutorialStep == 6) ? "star_bomb" : Inventory::rollRandomItemId(rng);
             spawnRoomLoot(makeUid("puz"), LootSpawnState::Kind::Item, 88.0f, 88.0f, itemId);
@@ -2079,7 +2092,7 @@ void resetPuzzleBlocks(bool playSound) {
 void onRoomCleared() {
     RoomData& r = *g_game.currentRoom;
     r.cleared = true;
-    r.doorsLocked = false;
+    r.doorsLocked = (g_game.levelIndex == 6 && r.type == RoomType::Boss);
     g_audio.playSfx(SfxId::Unlock);
     if (g_game.isTutorial && r.tutorialExitDoor) {
         g_save.settings().tutorialCompleted = true;
@@ -2090,10 +2103,11 @@ void onRoomCleared() {
     for (auto& lp : g_game.localPlayers) {
         int acorn = Inventory::hasArtifact(lp.state.inventory, "lucky_acorn");
         if (acorn != -1) {
-            lp.state.shards += 3;
-            g_game.totalShardsCollected += 3;
+            int acornShards = Inventory::scaleShardAmount(3);
+            lp.state.shards += acornShards;
+            g_game.totalShardsCollected += acornShards;
             Inventory::consumeUse(lp.state.inventory, acorn, 1);
-            showToast("Lucky Acorn: +3 Shards!", 0xffe066);
+            showToast("Lucky Acorn: +" + std::to_string(acornShards) + " Shard" + (acornShards == 1 ? "!" : "s!"), 0xffe066);
         }
         int crown = Inventory::hasArtifact(lp.state.inventory, "moth_crown");
         if (crown != -1) Inventory::consumeUse(lp.state.inventory, crown, 1);
@@ -2155,7 +2169,7 @@ void tryAdvanceLevel(bool forceSkip) {
     }
 
     int nextLevel = g_game.levelIndex + 1;
-    uint32_t nextSeed = getDailySeed(nextLevel);
+    uint32_t nextSeed = getSeedForDate(g_game.runDateNum, nextLevel);
     if (g_net.mode == Net::Mode::Host) g_net.broadcastStart(nextSeed, nextLevel);
 
     GameStartParams gp;
@@ -2167,6 +2181,7 @@ void tryAdvanceLevel(bool forceSkip) {
     for (const auto& lp : g_game.localPlayers) gp.carryLocalPlayers.push_back(lp.state);
     gp.carrySkeletons = collectCarriedSkeletons();
     gp.carryRunStartMs = g_game.runStartMs;
+    gp.carryRunDateNum = g_game.runDateNum;
     gp.carryRunElapsedMs = g_game.runElapsedMs;
     gp.boughtAnything = g_game.boughtAnything;
     gp.revivedAnyone = g_game.revivedAnyone;
@@ -2480,6 +2495,10 @@ void loadRoom(int gx, int gy, float spawnX, float spawnY, bool isSpectating) {
 
     // Boss room
     if (room.type == RoomType::Boss) {
+        if (g_game.levelIndex == 6) {
+            // The final boss room seals permanently on entry, even after defeating the boss.
+            room.doorsLocked = true;
+        }
         if (!room.bossDefeated) {
             if (g_game.levelIndex == 6) {
                 g_game.nyarSummonPending = true;
@@ -2524,7 +2543,8 @@ void loadRoom(int gx, int gy, float spawnX, float spawnY, bool isSpectating) {
 void enterGame(const GameStartParams& params) {
     g_game = GameCtx{};
     g_game.levelIndex = params.levelIndex;
-    g_game.floorSeed = params.floorSeed ? params.floorSeed : getDailySeed(params.levelIndex);
+    g_game.runDateNum = params.carryRunDateNum ? params.carryRunDateNum : getDailyDateNum();
+    g_game.floorSeed = params.floorSeed ? params.floorSeed : getSeedForDate(g_game.runDateNum, params.levelIndex);
     g_game.isTutorial = params.isTutorial;
     g_game.tutorialReturnToMenu = params.tutorialReturnToMenu;
     g_game.previousFloorsRoomsCleared = params.resetRun ? 0 : params.carryRoomsCleared;
@@ -2911,10 +2931,15 @@ void updateGame(float dt) {
             g_game.nyarGrabbedMs = std::max(0.0f, g_game.nyarGrabbedMs - dt);
             for (const auto& e : g_game.enemies) {
                 if (e.alive && e.defId == "nyarlathotep") {
-                    actor.state.x = std::max(22.0f, std::min(static_cast<float>(g_game.roomWidthPx - 22),
-                                             e.x + std::cos(g_game.nyarArmAngle) * g_game.nyarArmLength));
-                    actor.state.y = std::max(22.0f, std::min(static_cast<float>(g_game.roomHeightPx - 22),
-                                             e.y + std::sin(g_game.nyarArmAngle) * g_game.nyarArmLength));
+                    const float maxX = std::max(22.0f, static_cast<float>(g_game.roomWidthPx - 22));
+                    const float maxY = std::max(22.0f, static_cast<float>(g_game.roomHeightPx - 22));
+                    float tx = std::max(22.0f, std::min(maxX, e.x + std::cos(g_game.nyarArmAngle) * g_game.nyarArmLength));
+                    float ty = std::max(22.0f, std::min(maxY, e.y + std::sin(g_game.nyarArmAngle) * g_game.nyarArmLength));
+                    ty += 1.0f; // Phaser body is 7x7, centred 1px below the sprite origin
+                    resolveCircleWalls(tx, ty, 3.5f, true);
+                    ty -= 1.0f;
+                    actor.state.x = std::max(22.0f, std::min(maxX, tx));
+                    actor.state.y = std::max(22.0f, std::min(maxY, ty));
                     break;
                 }
             }
@@ -2923,11 +2948,15 @@ void updateGame(float dt) {
 
         if (!g_localCoopActive && g_game.nyarThrowMs > 0.0f) {
             g_game.nyarThrowMs = std::max(0.0f, g_game.nyarThrowMs - dt);
+            const float maxX = std::max(22.0f, static_cast<float>(g_game.roomWidthPx - 22));
+            const float maxY = std::max(22.0f, static_cast<float>(g_game.roomHeightPx - 22));
             actor.state.x += g_game.nyarThrowVx * (dt / 1000.0f);
             actor.state.y += g_game.nyarThrowVy * (dt / 1000.0f);
             actor.state.y += 1.0f; // Phaser body is 7x7, centred 1px below the sprite origin
             resolveCircleWalls(actor.state.x, actor.state.y, 3.5f, true);
             actor.state.y -= 1.0f;
+            actor.state.x = std::max(22.0f, std::min(maxX, actor.state.x));
+            actor.state.y = std::max(22.0f, std::min(maxY, actor.state.y));
             continue;
         }
 
@@ -3308,7 +3337,7 @@ void updateGame(float dt) {
             if (entered) {
                 if (d.isTestExit) {
                     GameStartParams gp;
-                    gp.levelIndex = 0; gp.floorSeed = getDailySeed(0); gp.resetRun = false; gp.exitedTestRoom = true;
+                    gp.levelIndex = 0; gp.floorSeed = getSeedForDate(g_game.runDateNum, 0); gp.carryRunDateNum = g_game.runDateNum; gp.resetRun = false; gp.exitedTestRoom = true;
                     gp.hasCarryPlayer = true;
                     gp.carryPlayer = g_game.localPlayers[0].state;
                     for (const auto& lp : g_game.localPlayers) gp.carryLocalPlayers.push_back(lp.state);

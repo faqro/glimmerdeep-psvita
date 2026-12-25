@@ -74,7 +74,7 @@ inline uint32_t deriveSeed(uint32_t baseSeed, int a, int b = 0) {
     return h ^ (h >> 16);
 }
 
-inline uint32_t getDailySeed(int levelIndex = 0) {
+inline uint32_t getDailyDateNum() {
     int y = 2026, m = 1, d = 1;
 #if defined(__vita__)
     SceDateTime dt;
@@ -88,6 +88,13 @@ inline uint32_t getDailySeed(int levelIndex = 0) {
             y = lt->tm_year + 1900; m = lt->tm_mon + 1; d = lt->tm_mday;
         }
     }
-    uint32_t dateNum = static_cast<uint32_t>(y * 10000 + m * 100 + d);
+    return static_cast<uint32_t>(y * 10000 + m * 100 + d);
+}
+
+inline uint32_t getSeedForDate(uint32_t dateNum, int levelIndex = 0) {
     return deriveSeed(dateNum, levelIndex + 1, static_cast<int>(0x9e3779b9u));
+}
+
+inline uint32_t getDailySeed(int levelIndex = 0) {
+    return getSeedForDate(getDailyDateNum(), levelIndex);
 }

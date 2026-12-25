@@ -38,6 +38,7 @@ struct GameStartParams {
     std::vector<PlayerStateSnapshot> carryLocalPlayers;
     std::vector<CarriedSkeleton> carrySkeletons;
     uint64_t carryRunStartMs = 0;
+    uint32_t carryRunDateNum = 0;
     uint64_t carryRunElapsedMs = 0;
     bool boughtAnything = false;
     bool revivedAnyone = false;

@@ -193,6 +193,7 @@ void killEnemy(ActiveEnemy& enemy) {
 
     if (enemy.isBoss) {
         if (enemy.defId == "nyarlathotep") {
+            for (auto& re : g_game.currentRoom->enemies) { re.hp = 0.0f; re.alive = false; }
             for (auto& m : g_game.enemies) {
                 if (&m == &enemy || !m.alive) continue;
                 spawnParticles(m.x, m.y, 0xff8c1a, 5);
@@ -206,14 +207,14 @@ void killEnemy(ActiveEnemy& enemy) {
         clearBossFxState();
         g_game.currentRoom->bossDefeated = true;
         g_game.currentRoom->cleared = true;
-        g_game.currentRoom->doorsLocked = false;
+        g_game.currentRoom->doorsLocked = (g_game.levelIndex == 6);
         if (syncAnvilDoors()) showToast("Stone grinds somewhere on the floor...", 0x9ca3af);
         g_audio.playSfx(SfxId::BossDead);
         g_audio.stopBossLaughLoop();
         g_audio.setMusicTrack((g_game.levelIndex == 6) ? MusicTrack::DarkCave : MusicTrack::Normal);
 
         const std::string u1 = makeUid("boss_sh"), u2 = makeUid("boss_itm");
-        spawnRoomLoot(u1, LootSpawnState::Kind::Shard, ex - 16.0f, ey, "", 12);
+        spawnRoomLoot(u1, LootSpawnState::Kind::Shard, ex - 16.0f, ey, "", Inventory::scaleShardAmount(12));
         SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) + 55u);
         spawnRoomLoot(u2, LootSpawnState::Kind::Item, ex + 16.0f, ey, Inventory::rollRandomItemId(rng));
 
@@ -223,9 +224,13 @@ void killEnemy(ActiveEnemy& enemy) {
     }
 
     const auto* ed = Data::findEnemy(enemy.defId);
+    int baseShard = ed ? ed->shardDrop : 2;
     int bonus = (g_game.floor.modifier == LevelModifierId::GreedyShadows) ? 1 : 0;
-    const std::string su = makeUid("sh");
-    spawnRoomLoot(su, LootSpawnState::Kind::Shard, ex, ey, "", (ed ? ed->shardDrop : 2) + bonus);
+    int shardAmount = (baseShard > 0) ? Inventory::scaleShardAmount(baseShard + bonus) : 0;
+    if (shardAmount > 0) {
+        const std::string su = makeUid("sh");
+        spawnRoomLoot(su, LootSpawnState::Kind::Shard, ex, ey, "", shardAmount);
+    }
     if ((std::rand() % 100) < (ed ? Data::heartDropPercent(enemy.defId) : 18)) {
         const std::string hu = makeUid("ht");
         spawnRoomLoot(hu, LootSpawnState::Kind::Heart, ex + 8.0f, ey);
@@ -589,17 +594,25 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
         bool grabbed = false;
         for (size_t i = 0; i < g_game.localPlayers.size(); ++i) {
             auto& lp = g_game.localPlayers[i];
-            if (lp.state.downed || StatusEffects::has(lp.state.statusEffects, StatusEffectId::Giant)) continue;
+            if (lp.state.downed) continue;
             if (dist2(tipX, tipY, lp.state.x, lp.state.y) < 15.0f) {
-                g_game.nyarArmState = 2;
-                g_game.nyarGrabbedMs = g_localCoopActive ? 450.0f : 1500.0f;
-                g_game.nyarGrabbedIdx = static_cast<int>(i);
-                damagePlayer(lp, 1);
+                if (StatusEffects::has(lp.state.statusEffects, StatusEffectId::Giant)) {
+                    g_game.nyarArmState = 3;
+                } else {
+                    g_game.nyarArmState = 2;
+                    g_game.nyarGrabbedMs = g_localCoopActive ? 450.0f : 1500.0f;
+                    g_game.nyarGrabbedIdx = static_cast<int>(i);
+                }
+                damagePlayer(lp, 1, false, false, true);
                 grabbed = true;
                 break;
             }
         }
-        if (!grabbed && g_game.nyarArmLength >= 126.0f) g_game.nyarArmState = 3;
+        if (!grabbed && (tipX <= 22.0f || tipX >= g_game.roomWidthPx - 22.0f ||
+                         tipY <= 22.0f || tipY >= g_game.roomHeightPx - 22.0f ||
+                         isPointSolid(tipX, tipY, false))) {
+            g_game.nyarArmState = 3;
+        }
     } else if (g_game.nyarArmState == 2) {
         int gi = std::min(g_game.nyarGrabbedIdx, static_cast<int>(g_game.localPlayers.size()) - 1);
         auto& victim = g_game.localPlayers[gi];
@@ -610,7 +623,7 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
             g_game.nyarThrowVy = std::sin(g_game.nyarArmAngle) * 230.0f;
             g_game.nyarThrowMs = (giant || g_localCoopActive) ? 0.0f : 360.0f;
             g_game.nyarGrabbedMs = 0.0f;
-            damagePlayer(victim, 2);
+            damagePlayer(victim, 2, false, false, true);
             triggerCameraShake(180.0f, 1.6f);
             g_game.nyarArmState = 3;
         }
@@ -660,7 +673,7 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
                         g_audio.playSfx(SfxId::Swing);
                         spawnParticles(lp.state.x, lp.state.y, 0x6ef3ff, 8);
                     } else {
-                        damagePlayer(lp, 2);
+                        damagePlayer(lp, 2, false, false, true);
                     }
                     hit = true;
                     break;
@@ -696,7 +709,7 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
                     g_gfx.fillCircle(cx, cy, r, 0x05030a, 0.95f);
                     g_gfx.strokeCircle(cx, cy, r, 1.5f, 0x7e22ce, 0.9f);
                 }, [=]() {
-                    if (!g_game.currentRoom || g_game.currentRoom->type != RoomType::Boss) return;
+                    if (!g_game.currentRoom || g_game.currentRoom->type != RoomType::Boss || g_game.currentRoom->bossDefeated) return;
                     spawnBossAdd(uid.c_str(), "eldritch_spawn", sx, sy);
                     spawnParticles(sx, sy, 0x7e22ce, 8);
                     spawnParticles(sx, sy, 0xff8c1a, 4);
@@ -737,13 +750,21 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
             g_game.nyarRainHeartAlt = false;
         }
         SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) ^ static_cast<uint32_t>(std::rand()));
+        const float centerX = g_game.roomWidthPx * 0.5f;
+        const float centerY = g_game.roomHeightPx * 0.5f;
+        constexpr float minCenterDist = 64.0f;
+        const int maxX = std::max(40, g_game.roomWidthPx - 36);
+        const int maxY = std::max(40, g_game.roomHeightPx - 36);
         for (int i = 0; i < playerCount && floorItems < 10; ++i) {
-            float tx = randRange(36, std::max(40, g_game.roomWidthPx - 36));
-            float ty = randRange(36, std::max(40, g_game.roomHeightPx - 36));
-            for (int tries = 0; tries < 8; ++tries) {
-                float cx = randRange(36, std::max(40, g_game.roomWidthPx - 36));
-                float cy = randRange(36, std::max(40, g_game.roomHeightPx - 36));
-                if (!isPointSolid(cx, cy, false)) { tx = cx; ty = cy; break; }
+            float tx = randRange(36, maxX);
+            float ty = randRange(36, maxY);
+            for (int tries = 0; tries < 24; ++tries) {
+                float cx = randRange(36, maxX);
+                float cy = randRange(36, maxY);
+                if (dist2(cx, cy, centerX, centerY) >= minCenterDist && !isPointSolid(cx, cy, false)) { tx = cx; ty = cy; break; }
+            }
+            if (dist2(tx, ty, centerX, centerY) < minCenterDist) {
+                tx = (tx < centerX) ? std::max(36.0f, centerX - minCenterDist) : std::min(static_cast<float>(maxX), centerX + minCenterDist);
             }
             std::string iid = (i == 0 && forceHeartdew) ? std::string("heartdew_potion") : Inventory::rollBossCombatItemId(rng);
             const std::string uid = makeUid("nyr");
@@ -772,7 +793,7 @@ void updateNyarlathotep(ActiveEnemy& e, float angle, float dt, float slowFactor)
 void updateBossAI(ActiveEnemy& e, float angle, float dist, float dt, float slowFactor) {
     const auto* bd = Data::findBoss(e.defId);
     uint32_t accent = bd ? bd->accentColor : 0xf49ac1;
-    if (e.hp < e.maxHp * 0.5f && e.phase == 1 && e.defId != "nyarlathotep") {
+    if (e.hp < e.maxHp * 0.5f && e.phase == 1) {
         e.phase = 2;
         spawnParticles(e.x, e.y, accent, 14);
     }
@@ -1291,12 +1312,12 @@ void applyContactDamage(ActiveEnemy& e) {
     for (auto& lp : g_game.localPlayers) {
         if (lp.state.downed) continue;
         if (dist2(e.x, e.y, lp.state.x, lp.state.y) >= hitDist) continue;
-        if (StatusEffects::has(lp.state.statusEffects, StatusEffectId::Giant)) continue;
+        if (e.defId != "nyarlathotep" && StatusEffects::has(lp.state.statusEffects, StatusEffectId::Giant)) continue;
         if (e.defId == "mycelium_mite" && lp.invulnMs <= 0.0f && lp.dodgeMs <= 0.0f) {
             StatusEffects::add(lp.state.statusEffects, StatusEffectId::Poisoned, 2500.0f);
             spawnParticles(lp.state.x, lp.state.y, 0x9ef01a, 4);
         }
-        damagePlayer(lp, e.damage);
+        damagePlayer(lp, e.damage, false, false, e.defId == "nyarlathotep");
     }
     float skDist = e.isBoss ? 18.0f : 11.0f;
     for (auto& sk : g_game.skeletons) {
