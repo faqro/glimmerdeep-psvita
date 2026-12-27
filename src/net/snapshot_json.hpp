@@ -110,6 +110,7 @@ inline Json snapshotToJson(const PlayerStateSnapshot& ps) {
     pj.set("animState", ps.animState); pj.set("flipX", ps.flipX);
     pj.set("inventory", inventoryToJson(ps));
     pj.set("statusEffects", statusEffectsToJson(ps));
+    if (ps.chilled) pj.set("chilled", true);
     return pj;
 }
 
