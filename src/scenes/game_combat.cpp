@@ -68,6 +68,19 @@ void broadcastItemFx(const LocalPlayerActor& actor, const std::string& itemId,
     g_net.broadcastAttack(ev);
 }
 
+// The syringe is only thrown when another living player shares the room; otherwise it heals its user
+static bool hasAllyInRoom(const LocalPlayerActor& actor) {
+    for (const auto& lp : g_game.localPlayers) {
+        if (&lp != &actor && !lp.state.downed) return true; // local co-op partners share the room
+    }
+    if (g_net.mode == Net::Mode::Solo || !g_game.currentRoom) return false;
+    for (const auto& kv : g_game.remotePlayers) {
+        const auto& al = kv.second.snap;
+        if (!al.downed && al.gx == g_game.currentRoom->gx && al.gy == g_game.currentRoom->gy) return true;
+    }
+    return false;
+}
+
 // fromProjectile: an enemy projectile still hurts during an Umbral Lance charge, unlike body contact, hazards and everything else
 void damagePlayer(LocalPlayerActor& actor, int rawDmg, bool fromBurn, bool fromProjectile, bool ignoreGiant) {
     if (actor.state.name == "ADMIN" || g_net.localName == "ADMIN") return;
@@ -594,7 +607,17 @@ void spawnWeaponAttack(float x, float y, float angle, const std::string& weaponI
             if (px < 17.0f || px > g_game.roomWidthPx - 17.0f || py < 17.0f || py > g_game.roomHeightPx - 17.0f ||
                 isWallSolid(px, py)) { reach = d; break; }
         }
-        fxHeldWeaponPulse(x, y, angle, prism, reach);
+        if (prism) { // drawn every frame for as long as their attacks keep arriving
+            auto it = g_game.remotePlayers.find(ownerId);
+            if (it != g_game.remotePlayers.end()) {
+                it->second.beamMs = 300.0f;
+                it->second.beamAngle = angle;
+                it->second.beamRange = w->range;
+            }
+            spawnFireParticles(x + std::cos(angle) * reach, y + std::sin(angle) * reach, 1);
+        } else {
+            fxHeldWeaponPulse(x, y, angle, reach);
+        }
         return;
     }
 
@@ -782,7 +805,7 @@ void useConsumable(LocalPlayerActor& actor, int slotIdx) {
         showToast("+" + std::to_string(heal) + " HP!", 0xff5d8f);
     } else if (id == "syringe") {
         int heal = static_cast<int>(std::round(3.0f * modMult));
-        if (g_net.mode == Net::Mode::Solo && !g_localCoopActive) {
+        if (!hasAllyInRoom(actor)) {
             actor.state.hp = std::min(actor.state.maxHp, actor.state.hp + heal);
             g_game.healedAtAll = true;
             g_audio.playSfx(SfxId::Heal);
@@ -1623,7 +1646,7 @@ void updateHeldWeapons(LocalPlayerActor& actor, float dt) {
         actor.flameFxAccumMs += dt;
         if (actor.flameFxAccumMs >= 38.0f) {
             actor.flameFxAccumMs = 0.0f;
-            fxHeldWeaponPulse(actor.state.x, actor.state.y, actor.state.aimAngle, false, maxReach, 2);
+            fxHeldWeaponPulse(actor.state.x, actor.state.y, actor.state.aimAngle, maxReach, 2);
         }
         std::vector<ActiveEnemy*> inStream;
         for (auto& e : g_game.enemies) {
@@ -1985,7 +2008,7 @@ void updateProjectiles(float dt) {
             }
         }
 
-        if (pr.boomerang || pr.starShatter || pr.starBomb) pr.rotation += dt * (pr.boomerang ? 1.1f : 0.6f) * DEG;
+        if (pr.spinSpeed == 0.0f && (pr.boomerang || pr.starShatter || pr.starBomb)) pr.rotation += dt * (pr.boomerang ? 1.1f : 0.6f) * DEG;
         if (pr.lunarDisc) {
             pr.lunarSliceMs += dt;
             if (pr.lunarSliceMs >= 200.0f) { pr.lunarSliceMs = 0.0f; pr.hitUids.clear(); }

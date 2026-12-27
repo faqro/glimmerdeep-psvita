@@ -505,6 +505,113 @@ void drawAnvilSprite(float cx, float cy, float alpha) {
     }
 }
 
+// ---- Shared puzzle / hidden room state (online co-op) ----
+static void broadcastRoomEvent(const RoomData& r, const char* kind, const char* targetId, int value) {
+    if (g_net.mode == Net::Mode::Solo) return;
+    Net::Json ev = Net::Json::object();
+    ev.set("peerId", g_game.curPlayer().id);
+    ev.set("gx", r.gx); ev.set("gy", r.gy);
+    ev.set("kind", kind); ev.set("targetId", targetId); ev.set("uses", value);
+    g_net.broadcastInteract(ev);
+}
+
+static void broadcastPuzzle(const RoomData& r, const char* part, int value) { broadcastRoomEvent(r, "puzzle", part, value); }
+static void broadcastSecret(const RoomData& r, const char* what) { broadcastRoomEvent(r, "secret", what, 0); }
+
+static int plateMask(const RoomData& r) {
+    int mask = 0;
+    for (const auto& p : r.puzzlePlates) if (p.activated) mask |= 1 << (p.order - 1);
+    return mask;
+}
+
+static int lightMask(const RoomData& r) {
+    int mask = 0;
+    for (const auto& c : r.puzzleLights) if (c.lit) mask |= 1 << (c.gy * 3 + c.gx);
+    return mask;
+}
+
+static void startSimonPlayback() {
+    g_game.simonPlaying = true;
+    g_game.simonPlayMs = 0.0f;
+    g_game.simonFlashRune = -1;
+    showToast("Watch & remember the 6-rune sequence!", 0xffe066);
+}
+
+// Rebuilds the current room so a wall a teammate opened becomes a doorway
+static void rebuildForOpenedWall() {
+    g_audio.playSfx(SfxId::Unlock);
+    showToast("Secret passage opened!", 0xffe066);
+    auto& ps = g_game.curPlayer();
+    loadRoom(g_game.currentRoom->gx, g_game.currentRoom->gy, ps.x, ps.y, ps.downed);
+}
+
+// Shared by the local solver and a teammate's "puzzle" message; online only the host spawns the one reward
+static void markPuzzleSolved(RoomData& r, const std::string& msg) {
+    if (r.puzzleSolved) return;
+    r.puzzleSolved = true;
+    r.cleared = true;
+    const bool here = g_game.currentRoom == &r;
+    if (here) {
+        g_audio.playSfx(SfxId::PuzzleSuccess);
+        showToast(msg, 0x66ffd9);
+    }
+    if (g_net.mode == Net::Mode::Client) return;
+
+    auto drop = [&](const char* prefix, LootSpawnState::Kind kind, float x, const std::string& itemId, int amount) {
+        const std::string uid = makeUid(prefix);
+        if (here) {
+            spawnRoomLoot(uid, kind, x, 88.0f, itemId, amount);
+            return;
+        }
+        r.loot.push_back({ uid, kind, x, 88.0f, itemId, "", 0, amount, false });
+        if (g_net.mode == Net::Mode::Solo) return;
+        Net::Json ev = Net::Json::object();
+        ev.set("peerId", g_game.curPlayer().id);
+        ev.set("gx", r.gx); ev.set("gy", r.gy);
+        ev.set("kind", "drop"); ev.set("targetId", uid);
+        ev.set("lootKind", kind == LootSpawnState::Kind::Shard ? "shard" : kind == LootSpawnState::Kind::Chest ? "chest" : "item");
+        if (!itemId.empty()) ev.set("itemId", itemId);
+        ev.set("amount", amount); ev.set("x", x); ev.set("y", 88.0f);
+        g_net.broadcastInteract(ev);
+    };
+
+    SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) ^ static_cast<uint32_t>(std::rand()));
+    if (r.type == RoomType::Secret) {
+        drop("sec_ch", LootSpawnState::Kind::Chest, 88.0f, Inventory::rollSecretChestItemId(rng), 1);
+        drop("sec_s1", LootSpawnState::Kind::Shard, 64.0f, "", Inventory::scaleShardAmount(5));
+        drop("sec_s2", LootSpawnState::Kind::Shard, 112.0f, "", Inventory::scaleShardAmount(5));
+    } else {
+        const std::string itemId = (g_game.isTutorial && r.tutorialStep == 6) ? "star_bomb" : Inventory::rollRandomItemId(rng);
+        drop("puz", LootSpawnState::Kind::Item, 88.0f, itemId, 1);
+    }
+}
+
+// A teammate's puzzle progress. Values are the full state, so a missed step is repaired by the next one.
+static void applyRemotePuzzle(RoomData& r, const std::string& part, int value) {
+    if (r.puzzleSolved) return;
+    const bool here = g_game.currentRoom == &r;
+    if (part == "solved") {
+        for (auto& p : r.puzzlePlates) p.activated = true;
+        for (auto& c : r.puzzleLights) c.lit = true;
+        markPuzzleSolved(r, "A teammate solved the puzzle!");
+    } else if (part == "plates") {
+        for (auto& p : r.puzzlePlates) p.activated = (value >> (p.order - 1)) & 1;
+        if (here && value == 0) {
+            const auto& me = g_game.curPlayer();
+            for (const auto& p : r.puzzlePlates) {
+                if (dist2(me.x, me.y, p.tx * 16.0f + 8.0f, p.ty * 16.0f + 8.0f) < 12.0f) g_game.plateHeldId = p.id;
+            }
+        }
+    } else if (part == "lights") {
+        for (auto& c : r.puzzleLights) c.lit = (value >> (c.gy * 3 + c.gx)) & 1;
+    } else if (part == "simon" && !r.simonSequence.empty()) {
+        r.simonProgress = std::max(0, std::min(value, static_cast<int>(r.simonSequence.size()) - 1));
+    } else if (part == "simon_play") {
+        r.simonProgress = 0;
+        if (here && !g_game.simonPlaying) startSimonPlayback();
+    }
+}
+
 bool isNearClosedSecretWall(float x, float y) {
     if (!g_game.currentRoom || g_game.currentRoom->secretRevealed || g_game.currentRoom->anvilWall) return false;
     const auto& c = g_game.currentRoom->connections;
@@ -515,6 +622,7 @@ bool isNearClosedSecretWall(float x, float y) {
 bool tryOpenAdjacentSecretWall(float x, float y) {
     if (!isNearClosedSecretWall(x, y)) return false;
     g_game.currentRoom->secretRevealed = true;
+    broadcastSecret(*g_game.currentRoom, "wall");
     g_audio.playSfx(SfxId::Unlock);
     spawnParticlesKeep(x, y, 0xffe066, 12);
     showToast("Secret passage opened!", 0xffe066);
@@ -901,6 +1009,7 @@ void handleInteract(LocalPlayerActor& actor) {
                     if (std::abs(cell.gx - cgx) + std::abs(cell.gy - cgy) <= 1) cell.lit = !cell.lit;
                 }
                 g_audio.playSfx(SfxId::Pickup);
+                broadcastPuzzle(r, "lights", lightMask(r));
                 bool allLit = true;
                 for (const auto& cell : r.puzzleLights) if (!cell.lit) allLit = false;
                 if (allLit) solvePuzzle("Runes aligned! Secret unlocked!");
@@ -912,11 +1021,9 @@ void handleInteract(LocalPlayerActor& actor) {
     // 10. Memory Simon
     if ((r.type == RoomType::Puzzle || r.type == RoomType::Secret) && !r.puzzleSolved && !r.simonRunes.empty() && !g_game.simonPlaying) {
         if (dist2(px, py, 88.0f, 88.0f) < 20.0f) {
-            g_game.simonPlaying = true;
-            g_game.simonPlayMs = 0.0f;
-            g_game.simonFlashRune = -1;
             r.simonProgress = 0;
-            showToast("Watch & remember the 6-rune sequence!", 0xffe066);
+            broadcastPuzzle(r, "simon_play", 0);
+            startSimonPlayback();
             return;
         }
         for (const auto& sr : r.simonRunes) {
@@ -926,6 +1033,7 @@ void handleInteract(LocalPlayerActor& actor) {
                 g_game.simonTapMs = 220.0f;
                 if (r.simonProgress < static_cast<int>(r.simonSequence.size()) && r.simonSequence[r.simonProgress] == sr.idx) {
                     r.simonProgress++;
+                    broadcastPuzzle(r, "simon", r.simonProgress);
                     g_audio.playSfx(SfxId::Pickup);
                     spawnParticles(rx, ry, sr.color, 6);
                     if (r.simonProgress >= static_cast<int>(r.simonSequence.size())) {
@@ -936,6 +1044,7 @@ void handleInteract(LocalPlayerActor& actor) {
                     }
                 } else {
                     r.simonProgress = 0;
+                    broadcastPuzzle(r, "simon", 0);
                     g_audio.playSfx(SfxId::Hit);
                     showToast(std::string("Wrong rune! Center [") + InputManager::actionText(actor.scheme, GameAction::Interact) + "] to replay", 0xff5d8f);
                 }
@@ -971,6 +1080,20 @@ void applyAnvilDoorSync() {
     if (cr && cr->anvilWall && cr->cleared && !cr->doorsLocked && !g_game.transitioningLevel) {
         auto& ps = g_game.curPlayer();
         loadRoom(cr->gx, cr->gy, ps.x, ps.y);
+    }
+}
+
+// Black Staff skeletons arrive as flat x, y pairs in live states
+static void applyRemoteSkeletons(RemotePlayerState& rp, const Net::Json& st) {
+    if (!st.has("skeletons")) return;
+    const auto& flat = st.get("skeletons").items();
+    const size_t had = rp.skeletons.size();
+    rp.skeletons.resize(std::min<size_t>(flat.size() / 2, 16));
+    for (size_t i = 0; i < rp.skeletons.size(); ++i) {
+        auto& sk = rp.skeletons[i];
+        sk.tx = static_cast<float>(flat[i * 2].asNumber(0.0));
+        sk.ty = static_cast<float>(flat[i * 2 + 1].asNumber(0.0));
+        if (i >= had) { sk.x = sk.tx; sk.y = sk.ty; }
     }
 }
 
@@ -1128,6 +1251,7 @@ void setupNetworkingCallbacks() {
         applyRemoteSnapshot(st, peerId);
         auto& rp = g_game.remotePlayers[peerId];
         rp.lastDirectMs = g_game.elapsedMs;
+        applyRemoteSkeletons(rp, st);
         if (st.has("projectiles")) applyPeerProjectiles(peerId, st, rp);
     };
 
@@ -1368,6 +1492,16 @@ void setupNetworkingCallbacks() {
                     break;
                 }
             }
+        } else if (kind == "puzzle" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
+            applyRemotePuzzle(g_game.floor.rooms[gy][gx], tid, static_cast<int>(ev.get("uses").asInt(0)));
+        } else if (kind == "secret" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
+            RoomData& tr = g_game.floor.rooms[gy][gx];
+            if (tid == "found") {
+                tr.visited = true;
+            } else if (!tr.secretRevealed) {
+                tr.secretRevealed = true;
+                if (g_game.currentRoom == &tr) rebuildForOpenedWall();
+            }
         } else if (kind == "block_reset" && gx >= 0 && gx < 6 && gy >= 0 && gy < 6) {
             RoomData& tr = g_game.floor.rooms[gy][gx];
             for (auto& b : tr.puzzleBlocks) { b.tx = b.initialTx; b.ty = b.initialTy; }
@@ -1450,6 +1584,7 @@ void setupNetworkingCallbacks() {
                 it = g_game.remotePlayers.erase(it);
             } else ++it;
         }
+        bool openedHere = false;
         for (const auto& rs : sync.get("roomStates").items()) {
             int gx = static_cast<int>(rs.get("gx").asInt(0));
             int gy = static_cast<int>(rs.get("gy").asInt(0));
@@ -1459,9 +1594,12 @@ void setupNetworkingCallbacks() {
             bool prevLocked = r.doorsLocked;
             bool prevBoss = r.bossDefeated;
             r.visited = r.visited || rs.get("visited").asBool(false);
-            r.secretRevealed = rs.get("secretRevealed").asBool(r.secretRevealed);
+            // Only ever set: a teammate's solve or opened wall may not have reached the host yet
+            const bool prevSecret = r.secretRevealed;
+            r.secretRevealed = r.secretRevealed || rs.get("secretRevealed").asBool(false);
+            if (r.secretRevealed && !prevSecret && g_game.currentRoom == &r) openedHere = true;
             r.anvilUsed = r.anvilUsed || rs.get("anvilUsed").asBool(false);
-            r.puzzleSolved = rs.get("puzzleSolved").asBool(r.puzzleSolved);
+            r.puzzleSolved = r.puzzleSolved || rs.get("puzzleSolved").asBool(false);
             if (!selfAuth) {
                 r.cleared = rs.get("cleared").asBool(r.cleared);
                 r.doorsLocked = (g_game.levelIndex == 6 && r.type == RoomType::Boss) ? true : rs.get("doorsLocked").asBool(r.doorsLocked);
@@ -1577,6 +1715,7 @@ void setupNetworkingCallbacks() {
             (void)hostGx; (void)hostGy;
         }
         applyAnvilDoorSync();
+        if (openedHere) rebuildForOpenedWall();
 
         if (g_game.currentRoom && hostGx == g_game.currentRoom->gx && hostGy == g_game.currentRoom->gy && sync.has("projectiles"))
             applySyncedEnemyProjectiles(g_game.currentRoom->gx, g_game.currentRoom->gy, sync.get("projectiles"));
@@ -2017,22 +2156,8 @@ void destroyCrateByKey(const std::string& key, bool particles) {
 void solvePuzzle(const std::string& msg) {
     RoomData& r = *g_game.currentRoom;
     if (r.puzzleSolved) return;
-    r.puzzleSolved = true;
-    r.cleared = true;
-    g_audio.playSfx(SfxId::PuzzleSuccess);
-    showToast(msg, 0x66ffd9);
-    if (g_net.mode != Net::Mode::Client) {
-        SeededRandom rng(static_cast<uint32_t>(g_game.elapsedMs) ^ static_cast<uint32_t>(std::rand()));
-        if (r.type == RoomType::Secret) {
-            std::string chestItem = Inventory::rollSecretChestItemId(rng);
-            spawnRoomLoot(makeUid("sec_ch"), LootSpawnState::Kind::Chest, 88.0f, 88.0f, chestItem);
-            spawnRoomLoot(makeUid("sec_s1"), LootSpawnState::Kind::Shard, 64.0f, 88.0f, "", Inventory::scaleShardAmount(5));
-            spawnRoomLoot(makeUid("sec_s2"), LootSpawnState::Kind::Shard, 112.0f, 88.0f, "", Inventory::scaleShardAmount(5));
-        } else {
-            std::string itemId = (g_game.isTutorial && r.tutorialStep == 6) ? "star_bomb" : Inventory::rollRandomItemId(rng);
-            spawnRoomLoot(makeUid("puz"), LootSpawnState::Kind::Item, 88.0f, 88.0f, itemId);
-        }
-    }
+    broadcastPuzzle(r, "solved", 0);
+    markPuzzleSolved(r, msg);
 }
 
 void updateMirrorBeam(bool checkSolve) {
@@ -2237,6 +2362,8 @@ void loadRoom(int gx, int gy, float spawnX, float spawnY, bool isSpectating) {
     g_game.currentRoom = &room;
     const bool firstVisit = !room.visited;
     room.visited = true;
+    // A hidden room someone walks into shows on everyone's map
+    if (firstVisit && room.type == RoomType::Secret && !isSpectating) broadcastSecret(room, "found");
 
     g_game.roomEntryGraceMs = ROOM_ENTRY_GRACE_MS;
     for (auto& lp : g_game.localPlayers) lp.invulnMs = std::max(lp.invulnMs, ROOM_ENTRY_GRACE_MS);
@@ -2251,8 +2378,10 @@ void loadRoom(int gx, int gy, float spawnX, float spawnY, bool isSpectating) {
         if (Inventory::hasArtifact(lp.state.inventory, "wandering_eye") != -1) {
             for (int ry = 0; ry < 6; ++ry) {
                 for (int rx = 0; rx < 6; ++rx) {
-                    if (g_game.floor.rooms[ry][rx].exists && g_game.floor.rooms[ry][rx].type == RoomType::Secret) {
-                        g_game.floor.rooms[ry][rx].secretRevealed = true;
+                    RoomData& sr = g_game.floor.rooms[ry][rx];
+                    if (sr.exists && sr.type == RoomType::Secret && !sr.secretRevealed) {
+                        sr.secretRevealed = true;
+                        broadcastSecret(sr, "wall");
                     }
                 }
             }
@@ -2308,6 +2437,7 @@ void loadRoom(int gx, int gy, float spawnX, float spawnY, bool isSpectating) {
     g_game.blockPushCooldownMs = 0.0f;
     g_game.simonPlaying = false;
     g_game.simonFlashRune = -1;
+    g_game.plateHeldId.clear();
 
     // Build doors & solid wall tiles
     bool l7Open = (g_game.levelIndex == 6 && areAllLevel7ChambersCleared());
@@ -3297,8 +3427,17 @@ void updateGame(float dt) {
     // Pressure Plates
     if (g_game.currentRoom && (g_game.currentRoom->type == RoomType::Puzzle || g_game.currentRoom->type == RoomType::Secret) &&
         !g_game.currentRoom->puzzleSolved && g_game.plateCooldownMs <= 0.0f && !g_game.currentRoom->puzzlePlates.empty()) {
+        // A teammate reset the plates under this player: ignore that plate until they step off it
+        if (!g_game.plateHeldId.empty()) {
+            const auto& me = g_game.curPlayer();
+            bool on = false;
+            for (const auto& p2 : g_game.currentRoom->puzzlePlates) {
+                if (p2.id == g_game.plateHeldId && dist2(me.x, me.y, p2.tx * 16.0f + 8.0f, p2.ty * 16.0f + 8.0f) < 12.0f) on = true;
+            }
+            if (!on) g_game.plateHeldId.clear();
+        }
         for (auto& pl : g_game.currentRoom->puzzlePlates) {
-            if (pl.activated) continue;
+            if (pl.activated || pl.id == g_game.plateHeldId) continue;
             float px = pl.tx * 16.0f + 8.0f, py = pl.ty * 16.0f + 8.0f;
             bool stepped = false;
             for (const auto& lp : g_game.localPlayers) {
@@ -3311,6 +3450,7 @@ void updateGame(float dt) {
                 if (pl.order == nextOrder) {
                     pl.activated = true;
                     g_audio.playSfx(SfxId::Pickup);
+                    broadcastPuzzle(*g_game.currentRoom, "plates", plateMask(*g_game.currentRoom));
                     bool all = true;
                     for (const auto& p2 : g_game.currentRoom->puzzlePlates) if (!p2.activated) all = false;
                     if (all) solvePuzzle("Puzzle solved!");
@@ -3318,6 +3458,9 @@ void updateGame(float dt) {
                     for (auto& p2 : g_game.currentRoom->puzzlePlates) p2.activated = false;
                     g_audio.playSfx(SfxId::Hit);
                     showToast("Wrong order! Step 1 -> ... -> " + std::to_string(g_game.currentRoom->puzzlePlates.size()), 0xff5d8f);
+                    // Online, a player left standing there mustn't keep resetting everyone's progress
+                    if (g_net.mode != Net::Mode::Solo) g_game.plateHeldId = pl.id;
+                    broadcastPuzzle(*g_game.currentRoom, "plates", 0);
                 }
                 break;
             }
@@ -3546,6 +3689,12 @@ void updateGame(float dt) {
                 rp.displayX += (rp.snap.x - rp.displayX) * lerp;
                 rp.displayY += (rp.snap.y - rp.displayY) * lerp;
             }
+            rp.beamMs = std::max(0.0f, rp.beamMs - dt);
+            for (auto& sk : rp.skeletons) {
+                if (std::fabs(sk.tx - sk.x) > 1.0f) sk.flipX = sk.tx < sk.x;
+                if (dist2(sk.x, sk.y, sk.tx, sk.ty) > 48.0f) { sk.x = sk.tx; sk.y = sk.ty; }
+                else { sk.x += (sk.tx - sk.x) * lerp; sk.y += (sk.ty - sk.y) * lerp; }
+            }
         }
 
         g_game.pstateTimerMs += dt;
@@ -3564,7 +3713,7 @@ void updateGame(float dt) {
                 sp.set("ownerId", pr.ownerId); sp.set("damage", pr.damage);
                 if (pr.burns) sp.set("burns", true);
                 if (pr.scale != 1.0f) sp.set("scale", pr.scale);
-                if (pr.spinSpeed != 0.0f) sp.set("spinSpeed", pr.spinSpeed);
+                if (projectileSpin(pr) != 0.0f) sp.set("spinSpeed", projectileSpin(pr));
                 if (pr.rotateToVelocity) sp.set("rotateToVelocity", true);
                 if (pr.starBomb) { sp.set("starBomb", true); sp.set("textureKey", "item_star_bomb"); }
                 else sp.set("textureKey", pr.textureKey);
@@ -3572,6 +3721,13 @@ void updateGame(float dt) {
                 pn++;
             }
             pj.set("projectiles", ownProjs);
+            Net::Json skels = Net::Json::array(); // flat x, y pairs
+            for (const auto& sk : g_game.skeletons) {
+                if (!sk.alive) continue;
+                skels.push(static_cast<int>(sk.x));
+                skels.push(static_cast<int>(sk.y));
+            }
+            pj.set("skeletons", skels);
             g_net.broadcastPlayerState(pj);
             g_game.ownStateJson = pj;
 
@@ -3809,6 +3965,34 @@ static void drawWanderingEyeTrail() {
         if (!item.valid || item.id != "wandering_eye") continue;
         drawWanderingEyeTrailFrom(rp.displayX, rp.displayY, gx, gy);
     }
+}
+
+static void drawWardRing(float x, float y) {
+    g_gfx.fillCircle(x, y, 13.0f, 0x6ef3ff, 0.12f);
+    g_gfx.strokeCircle(x, y, 13.0f, 1.0f, 0x6ef3ff, 0.85f);
+}
+
+static void drawHeldBeam(float x, float y, float ex, float ey) {
+    g_gfx.drawLine(x, y, ex, ey, 7.0f, 0xff9f1c, 0.38f);
+    g_gfx.drawLine(x, y, ex, ey, 4.0f, 0xffe066, 0.85f);
+    g_gfx.drawLine(x, y, ex, ey, 1.8f, 0xffffff, 1.0f);
+    g_gfx.fillCircle(ex, ey, 4.5f, 0xffe066, 0.85f);
+    g_gfx.fillCircle(ex, ey, 2.2f, 0xffffff, 1.0f);
+}
+
+// A teammate's Haunter's Eye, stopping at the first wall, crate or enemy like the local one
+static void drawRemoteBeam(const RemotePlayerState& rp) {
+    const float c = std::cos(rp.beamAngle), s = std::sin(rp.beamAngle);
+    float ex = rp.displayX, ey = rp.displayY;
+    bool hit = false;
+    for (float d = 8.0f; d <= rp.beamRange && !hit; d += 4.0f) {
+        ex = rp.displayX + c * d;
+        ey = rp.displayY + s * d;
+        hit = isWallSolid(ex, ey);
+        for (const auto& cr : g_game.crates) hit = hit || (cr.alive && std::fabs(ex - cr.x) < 8.5f && std::fabs(ey - cr.y) < 8.5f);
+        for (const auto& e : g_game.enemies) hit = hit || (e.alive && dist2(ex, ey, e.x, e.y) < (e.isBoss ? 14.0f : 9.0f));
+    }
+    drawHeldBeam(rp.displayX, rp.displayY, ex, ey);
 }
 
 void renderGame() {
@@ -4292,7 +4476,19 @@ void renderGame() {
         const auto& rp = kv.second;
         if (rp.snap.gx != room.gx || rp.snap.gy != room.gy) continue;
         if (rp.pet.active && rp.pet.def) queuePet(rp.pet);
+        for (const auto& sk : rp.skeletons) {
+            int f = (static_cast<int>(g_game.elapsedMs / 240.0f) % 2);
+            queueDraw(3000.0f, [f, x = sk.x, y = sk.y, flip = sk.flipX]() {
+                g_gfx.drawSprite(Assets::TexId::ally_skeleton, x, y, f, 1.0f, 1.0f, 0.0f, 0xffffffu, 1.0f, flip);
+            });
+        }
         if (rp.reviveAnimMs > 0.0f) continue;
+        if (!rp.snap.downed) {
+            queueDraw(5000.0f, [&rp]() {
+                if (StatusEffects::has(rp.snap.statusEffects, StatusEffectId::Starward)) drawWardRing(rp.displayX, rp.displayY);
+                if (rp.beamMs > 0.0f) drawRemoteBeam(rp);
+            });
+        }
         queueDraw(rp.displayY + 6.0f - 0.001f, [&rp]() { drawPlayerCape(rp.cape, rp.snap); });
         if (!rp.snap.downed && rp.snap.paletteId == "flames") {
             queueDraw(rp.displayY + 6.0f - 0.0004f, [&rp]() { drawPlayerFlames(rp.snap, rp.displayX, rp.displayY, false); });
@@ -4352,23 +4548,14 @@ void renderGame() {
 
         queueDraw(5000.0f, [&lp]() {
         const auto& ps = lp.state;
-        if (StatusEffects::has(ps.statusEffects, StatusEffectId::Starward)) {
-            g_gfx.fillCircle(ps.x, ps.y, 13.0f, 0x6ef3ff, 0.12f);
-            g_gfx.strokeCircle(ps.x, ps.y, 13.0f, 1.0f, 0x6ef3ff, 0.85f);
-        }
+        if (StatusEffects::has(ps.statusEffects, StatusEffectId::Starward)) drawWardRing(ps.x, ps.y);
         if (!ps.downed) {
             float rx = ps.x + std::cos(ps.aimAngle) * 18.0f;
             float ry = ps.y + std::sin(ps.aimAngle) * 18.0f;
             g_gfx.fillCircle(rx, ry, 2.0f, 0xffe066, 0.9f);
             g_gfx.strokeCircle(rx, ry, 2.0f, 0.8f, 0x100d24, 0.9f);
         }
-        if (lp.beamActive) {
-            g_gfx.drawLine(ps.x, ps.y, lp.beamEndX, lp.beamEndY, 7.0f, 0xff9f1c, 0.38f);
-            g_gfx.drawLine(ps.x, ps.y, lp.beamEndX, lp.beamEndY, 4.0f, 0xffe066, 0.85f);
-            g_gfx.drawLine(ps.x, ps.y, lp.beamEndX, lp.beamEndY, 1.8f, 0xffffff, 1.0f);
-            g_gfx.fillCircle(lp.beamEndX, lp.beamEndY, 4.5f, 0xffe066, 0.85f);
-            g_gfx.fillCircle(lp.beamEndX, lp.beamEndY, 2.2f, 0xffffff, 1.0f);
-        }
+        if (lp.beamActive) drawHeldBeam(ps.x, ps.y, lp.beamEndX, lp.beamEndY);
         if (g_localCoopActive && !g_save.settings().hideUsernames) {
             static const uint32_t tagCols[4] = { 0x66ffd9, 0xffe066, 0xf49ac1, 0x6ef3ff };
             { float tw, th; g_gfx.measureText(ps.name, 8.0f, 0.0f, tw, th); g_gfx.fillRect(ps.x - tw * 0.5f - 2.0f, ps.y - 12.0f - th - 1.0f, tw + 4.0f, th + 2.0f, 0x000000, 0.18f); }
